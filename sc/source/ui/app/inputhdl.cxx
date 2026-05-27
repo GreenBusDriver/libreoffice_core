@@ -728,6 +728,25 @@ static void lcl_RemoveTabs(OUString& rStr)
     rStr = rStr.replace('\t', ' ');
 }
 
+static void lcl_RemoveRangeFinderCharAttribs( EditEngine* pEditEngine )
+{
+    pEditEngine->SetUpdateLayout(false);
+    sal_Int32 nCount = pEditEngine->GetParagraphCount();
+    for (sal_Int32 i=0; i<nCount; i++)
+        pEditEngine->RemoveCharAttribs( i, EE_CHAR_COLOR );
+    pEditEngine->SetUpdateLayout(true);
+}
+
+static bool lcl_UnbraceMatrixFormula( OUString& rStr )
+{
+    if (rStr.startsWith("{=") && rStr.endsWith("}"))
+    {
+        rStr = rStr.copy(1, rStr.getLength() - 2);
+        return true;
+    }
+    return false;
+}
+
 static void lcl_RemoveLineEnd(OUString& rStr)
 {
     rStr = convertLineEnd(rStr, LINEEND_LF);
@@ -2567,11 +2586,7 @@ void ScInputHandler::RemoveAdjust()
 void ScInputHandler::RemoveRangeFinder()
 {
     // Delete pRangeFindList and colors
-    mpEditEngine->SetUpdateLayout(false);
-    sal_Int32 nCount = mpEditEngine->GetParagraphCount(); // Could just have been inserted
-    for (sal_Int32 i=0; i<nCount; i++)
-        mpEditEngine->RemoveCharAttribs( i, EE_CHAR_COLOR );
-    mpEditEngine->SetUpdateLayout(true);
+    lcl_RemoveRangeFinderCharAttribs( mpEditEngine.get() );
 
     EditView* pActiveView = pTopView ? pTopView : pTableView;
     pActiveView->ShowCursor( false );
@@ -2579,9 +2594,9 @@ void ScInputHandler::RemoveRangeFinder()
     DeleteRangeFinder(); // Deletes the list and the labels on the table
 }
 
-void ScInputHandler::RefreshRangeFinderFromEdit()
+void ScInputHandler::UpdateRangeFinder()
 {
-    if (bInRangeUpdate || bCreatingFuncView || eMode == SC_INPUT_NONE)
+    if (bInRangeUpdate || bCreatingFuncView || eMode==SC_INPUT_NONE)
         return;
 
     if (!pActiveViewSh || !ScModule::get()->GetInputOptions().GetRangeFinder())
@@ -2593,19 +2608,11 @@ void ScInputHandler::RefreshRangeFinderFromEdit()
 
     OUString aStr = GetEditText(mpEditEngine.get());
     lcl_RemoveTabs(aStr);
-
-    if (aStr.startsWith("{=") && aStr.endsWith("}"))
-        aStr = aStr.copy(1, aStr.getLength() - 2);
+    lcl_UnbraceMatrixFormula(aStr);
 
     if (StartsLikeFormula(aStr))
     {
-        // Re-parse on each edit change (Google Sheets–style live colors). Strip old
-        // ref colors first; InitRangeFinder only sets color on valid parsed refs.
-        mpEditEngine->SetUpdateLayout(false);
-        const sal_Int32 nParas = mpEditEngine->GetParagraphCount();
-        for (sal_Int32 i = 0; i < nParas; ++i)
-            mpEditEngine->RemoveCharAttribs(i, EE_CHAR_COLOR);
-        mpEditEngine->SetUpdateLayout(true);
+        lcl_RemoveRangeFinderCharAttribs( mpEditEngine.get() );
         InitRangeFinder(aStr);
     }
     else if (pRangeFindList)
@@ -2762,10 +2769,9 @@ bool ScInputHandler::StartTable(sal_Unicode cTyped, bool bFromCommand, bool bInp
             // cTyped!=0 is overtyping, not editing.
             mbEditingExistingContent = !cTyped && !aStr.isEmpty();
 
-            if (aStr.startsWith("{=") && aStr.endsWith("}") )  // Matrix formula?
+            if (lcl_UnbraceMatrixFormula(aStr))  // Matrix formula?
             {
                 monPrevBlockMode = ScEnterMode::MATRIX;
-                aStr = aStr.copy(1, aStr.getLength() -2);
                 mpEditEngine->SetTextCurrentDefaults(aStr);
                 if ( pInputWin )
                     pInputWin->SetTextString(aStr, true);
@@ -2985,7 +2991,7 @@ void ScInputHandler::DataChanged( bool bFromTopNotify, bool bSetModified )
     }
 
     UpdateFormulaMode();
-    RefreshRangeFinderFromEdit();
+    UpdateRangeFinder();
     bTextValid = false; // Changes only in the EditEngine
     bInOwnChange = false;
 }
