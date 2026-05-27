@@ -164,6 +164,7 @@ private:
     EditView*       GetFuncEditView();
     void            RemoveAdjust();
     void            RemoveRangeFinder();
+    void            RefreshRangeFinderFromEdit();
     void            DeleteRangeFinder();
     void            UpdateParenthesis();
     void            UpdateAutoCorrFlag();

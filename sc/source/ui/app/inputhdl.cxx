@@ -2579,6 +2579,39 @@ void ScInputHandler::RemoveRangeFinder()
     DeleteRangeFinder(); // Deletes the list and the labels on the table
 }
 
+void ScInputHandler::RefreshRangeFinderFromEdit()
+{
+    if (bInRangeUpdate || bCreatingFuncView || eMode == SC_INPUT_NONE)
+        return;
+
+    if (!pActiveViewSh || !ScModule::get()->GetInputOptions().GetRangeFinder())
+    {
+        if (pRangeFindList)
+            RemoveRangeFinder();
+        return;
+    }
+
+    OUString aStr = GetEditText(mpEditEngine.get());
+    lcl_RemoveTabs(aStr);
+
+    if (aStr.startsWith("{=") && aStr.endsWith("}"))
+        aStr = aStr.copy(1, aStr.getLength() - 2);
+
+    if (StartsLikeFormula(aStr))
+    {
+        // Re-parse on each edit change (Google Sheets–style live colors). Strip old
+        // ref colors first; InitRangeFinder only sets color on valid parsed refs.
+        mpEditEngine->SetUpdateLayout(false);
+        const sal_Int32 nParas = mpEditEngine->GetParagraphCount();
+        for (sal_Int32 i = 0; i < nParas; ++i)
+            mpEditEngine->RemoveCharAttribs(i, EE_CHAR_COLOR);
+        mpEditEngine->SetUpdateLayout(true);
+        InitRangeFinder(aStr);
+    }
+    else if (pRangeFindList)
+        RemoveRangeFinder();
+}
+
 bool ScInputHandler::StartTable(sal_Unicode cTyped, bool bFromCommand, bool bInputActivated,
         ScEditEngineDefaulter* pTopEngine, const ErrorHdl& errorHdl)
 {
@@ -2880,9 +2913,6 @@ void ScInputHandler::DataChanged( bool bFromTopNotify, bool bSetModified )
         bModified = true;
     bSelIsRef = false;
 
-    if ( pRangeFindList && !bInRangeUpdate )
-        RemoveRangeFinder(); // Delete attributes and labels
-
     UpdateParenthesis(); // Highlight parentheses anew
 
     const bool bUpdateKit = comphelper::LibreOfficeKit::isActive() && pActiveViewSh && pInputWin;
@@ -2955,6 +2985,7 @@ void ScInputHandler::DataChanged( bool bFromTopNotify, bool bSetModified )
     }
 
     UpdateFormulaMode();
+    RefreshRangeFinderFromEdit();
     bTextValid = false; // Changes only in the EditEngine
     bInOwnChange = false;
 }
