@@ -13,6 +13,8 @@
     <src lang="en-US" xlink:href="pkg-description/pkg-description.en"/>
   </extension-description>
   <dependencies>
-    <OpenOffice.org-minimal-version name="LibreOffice 7.0" value="7.0"/>
+    <LibreOffice-minimal-version xmlns:l="http://libreoffice.org/extensions/description/2011"
+                                 l:name="LibreOffice 7.0"
+                                 value="7.0"/>
   </dependencies>
 </description>

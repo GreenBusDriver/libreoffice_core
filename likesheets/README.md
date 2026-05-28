@@ -23,6 +23,10 @@ make
 
 Produces `LikeSheets-1.0.0.oxt`.
 
+## Requirements
+
+- **LibreOffice 7.0+** (declared as `LibreOffice-minimal-version` in the extension manifest; do not use legacy `OpenOffice.org-minimal-version` only — that checks a separate OOo compatibility number, not your LO version).
+
 ## Install
 
 1. Quit LibreOffice (recommended).
