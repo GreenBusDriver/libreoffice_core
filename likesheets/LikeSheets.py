@@ -253,9 +253,7 @@ def _enum_vcl_windows(root, seen=None):
             pass
 
 
-# Calc client chrome inside the frame container (row/col headers, approx. pixels).
-_GRID_COL_HEADER_PX = 46
-_GRID_ROW_HEADER_PX = 68
+# Calc grid sizing defaults.
 _FLOATER_MIN_WIDTH = 72
 _FLOATER_HEIGHT_PX = 24
 _KEY_RETURN = 1280
@@ -314,36 +312,68 @@ def _sum_row_heights_px(sheet, row_start, row_end):
     return total
 
 
+def _addr_tuple(addr):
+    if addr is None:
+        return None
+    return (addr.Sheet, addr.Column, addr.Row)
+
+
+def _addr_same(a, b):
+    return _addr_tuple(a) == _addr_tuple(b)
+
+
+def _find_largest_vcl_window(root):
+    """Best-effort Calc grid view window (largest descendant of component window)."""
+    if root is None:
+        return None
+    best = root
+    best_area = 0
+    try:
+        ps = root.getPosSize()
+        best_area = ps.Width * ps.Height
+    except Exception:
+        pass
+    for win in _enum_vcl_windows(root):
+        try:
+            ps = win.getPosSize()
+            area = ps.Width * ps.Height
+            if area > best_area:
+                best_area = area
+                best = win
+        except Exception:
+            pass
+    return best
+
+
 def _panel_anchor_rect(ctrl, doc, addr):
-    """Screen position/size for a cell-sized floater at the viewport edge."""
+    """Screen position/size for floater at the cell (clamped to viewport edge if off-screen)."""
     vis = ctrl.getVisibleRange()
     frame = ctrl.getFrame() if ctrl is not None else None
-    comp = frame.getContainerWindow() if frame is not None else None
-    if comp is None:
+    comp = frame.getComponentWindow() if frame is not None else None
+    grid_win = _find_largest_vcl_window(comp) if comp is not None else None
+    if grid_win is None:
         return 80, 80, 200, _FLOATER_HEIGHT_PX
-    sx, sy = _window_screen_origin(comp)
-    ps = comp.getPosSize()
-    gx = sx + _GRID_COL_HEADER_PX
-    gy = sy + _GRID_ROW_HEADER_PX
-    gw = max(_FLOATER_MIN_WIDTH, ps.Width - _GRID_COL_HEADER_PX - 8)
-    gh = max(_FLOATER_HEIGHT_PX, ps.Height - _GRID_ROW_HEADER_PX - 8)
+    sx, sy = _window_screen_origin(grid_win)
+    ps = grid_win.getPosSize()
+    gw = max(_FLOATER_MIN_WIDTH, ps.Width)
+    gh = max(_FLOATER_HEIGHT_PX, ps.Height)
     sheet = doc.Sheets.getByIndex(addr.Sheet)
     cw = _col_width_px(sheet, addr.Column)
     ch = max(_row_height_px(sheet, addr.Row), _FLOATER_HEIGHT_PX)
     if vis.StartColumn <= addr.Column <= vis.EndColumn:
-        x = gx + _sum_col_widths_px(sheet, vis.StartColumn, addr.Column)
+        x = sx + _sum_col_widths_px(sheet, vis.StartColumn, addr.Column)
     elif addr.Column < vis.StartColumn:
-        x = gx
+        x = sx
     else:
-        x = gx + gw - cw
+        x = sx + gw - cw
     if vis.StartRow <= addr.Row <= vis.EndRow:
-        y = gy + _sum_row_heights_px(sheet, vis.StartRow, addr.Row)
+        y = sy + _sum_row_heights_px(sheet, vis.StartRow, addr.Row)
     elif addr.Row < vis.StartRow:
-        y = gy
+        y = sy
     else:
-        y = gy + gh - ch
-    x = max(gx, min(x, gx + gw - cw))
-    y = max(gy, min(y, gy + gh - ch))
+        y = sy + gh - ch
+    x = max(sx, min(x, sx + max(gw - cw, 0)))
+    y = max(sy, min(y, sy + max(gh - ch, 0)))
     w = min(max(cw, _FLOATER_MIN_WIDTH), gw)
     return int(x), int(y), int(w), int(ch)
 
@@ -426,6 +456,8 @@ def _init_runtime():
             self._syncing = False
             self._floater_visible = False
             self._user_dismissed = False
+            self._cell_edit_active = False
+            self._committing = False
             self._selection_listener = None
             self._modify_listener = None
             self._paint_listener = None
@@ -685,8 +717,9 @@ def _init_runtime():
                 self._hide_panel()
                 self._panel_state.set("hidden", "no selection")
                 return
-            if self.active_addr != addr:
+            if not _addr_same(self.active_addr, addr):
                 self._user_dismissed = False
+                self._cell_edit_active = False
                 if self._floater_is_open():
                     self._hide_panel()
             self.active_addr = addr
@@ -719,9 +752,13 @@ def _init_runtime():
                 return
             if self._user_dismissed:
                 return
-            if _panel_always_visible():
+            if not self._cell_edit_active:
+                self._hide_panel()
+                self._panel_state.set("hidden", "not editing — press Enter or double-click cell")
+                return
+            if _panel_skip_offscreen():
                 if not self._floater_is_open():
-                    log.info("panel", "LIKESHEETS_PANEL_ALWAYS — showing floater for %s"
+                    log.info("panel", "debug: showing floater while editing %s"
                              % _format_addr(self.active_addr))
                     self._show_panel(ctrl)
                 else:
@@ -803,18 +840,23 @@ def _init_runtime():
                 log.exception("panel", "commit to cell failed")
 
         def _commit_panel_and_close(self):
-            if not self._floater_is_open():
+            if not self._floater_is_open() or self._committing:
                 return
-            text = self.panel_text
-            if self.edit_control is not None:
-                try:
-                    text = self.edit_control.getText()
-                except Exception:
-                    pass
-            self._user_dismissed = True
-            self._commit_to_cell(text)
-            self._hide_panel()
-            log.info("panel", "formula floater committed and closed")
+            self._committing = True
+            try:
+                text = self.panel_text
+                if self.edit_control is not None:
+                    try:
+                        text = self.edit_control.getText()
+                    except Exception:
+                        pass
+                self._user_dismissed = True
+                self._cell_edit_active = False
+                self._commit_to_cell(text)
+                self._hide_panel()
+                log.info("panel", "formula floater committed and closed")
+            finally:
+                self._committing = False
 
         def _hook_floater_key_handler(self):
             ctrl = self._effective_controller()
@@ -969,12 +1011,11 @@ def _init_runtime():
                 self.panel._commit_panel_and_close()
             elif _is_escape_key(code):
                 self.panel._user_dismissed = True
+                self.panel._cell_edit_active = False
                 self.panel._hide_panel()
 
         def keyReleased(self, event):
-            code = _key_code_from_event(event)
-            if _is_return_key(code):
-                self.panel._commit_panel_and_close()
+            pass
 
         def disposing(self, event):
             pass
@@ -995,16 +1036,12 @@ def _init_runtime():
                 return True
             if _is_escape_key(code):
                 self.panel._user_dismissed = True
+                self.panel._cell_edit_active = False
                 self.panel._hide_panel()
                 return True
             return False
 
         def keyReleased(self, event):
-            if not self.panel._floater_is_open():
-                return False
-            if _is_return_key(_key_code_from_event(event)):
-                self.panel._commit_panel_and_close()
-                return True
             return False
 
         def disposing(self, event):
@@ -1021,6 +1058,16 @@ def _init_runtime():
             return False
 
         def keyReleased(self, event):
+            if self.panel._floater_is_open() or self.panel._committing:
+                return False
+            code = _key_code_from_event(event)
+            if _is_return_key(code) and not self.panel._user_dismissed:
+                if self.panel._should_track_cell():
+                    self.panel._cell_edit_active = True
+                    log.debug("panel", "edit session started (Return)")
+            elif _is_escape_key(code):
+                self.panel._cell_edit_active = False
+                self.panel._hide_panel()
             self.panel._on_view_input("key")
             return False
 
@@ -1029,6 +1076,13 @@ def _init_runtime():
 
         def mouseReleased(self, event):
             self.panel._on_view_input("mouse")
+            try:
+                if (int(event.ClickCount) >= 2 and not self.panel._user_dismissed
+                        and self.panel._should_track_cell()):
+                    self.panel._cell_edit_active = True
+                    log.debug("panel", "edit session started (double-click)")
+            except Exception:
+                pass
             return False
 
         def disposing(self, event):
@@ -1188,10 +1242,14 @@ _frames_with_listener = set()
 
 _FRAME_ACTION_NAMES = None  # set in _init_runtime()
 
-def _panel_always_visible():
-    """Debug: LIKESHEETS_PANEL_ALWAYS=1 shows the panel for any tracked formula cell."""
+def _panel_skip_offscreen():
+    """Debug: LIKESHEETS_PANEL_ALWAYS=1 skips off-screen check (still requires edit mode)."""
     return os.environ.get("LIKESHEETS_PANEL_ALWAYS", "").strip().lower() in (
         "1", "true", "yes")
+
+
+def _panel_always_visible():
+    return _panel_skip_offscreen()
 
 
 def _parse_job_environment(args):

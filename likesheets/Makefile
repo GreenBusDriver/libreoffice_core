@@ -1,6 +1,6 @@
 # Build LikeSheets.oxt (no LibreOffice compile required).
 EXTENSION_NAME = LikeSheets
-VERSION = 1.0.19
+VERSION = 1.0.20
 OXT = $(EXTENSION_NAME)-$(VERSION).oxt
 
 FILES = \
