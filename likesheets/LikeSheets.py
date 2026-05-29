@@ -46,6 +46,47 @@ _log_file_path = None
 _log_session_start = None
 _log_initialized = False
 
+# Formula editor when the active cell scrolls off-screen:
+#   inputbar (default) — focus Calc's built-in formula input line
+#   floater          — floating UnoControlDialog (legacy; placement still imperfect)
+FORMULA_UI_INPUTBAR = "inputbar"
+FORMULA_UI_FLOATER = "floater"
+_formula_ui_mode_value = None
+
+
+def _parse_formula_ui_mode():
+    """Floating panel is opt-in only; everything else uses the formula input bar."""
+    raw = os.environ.get("LIKESHEETS_FORMULA_UI", "").strip().lower()
+    if raw == "floater":
+        return FORMULA_UI_FLOATER
+    return FORMULA_UI_INPUTBAR
+
+
+def _reset_formula_ui_mode():
+    global _formula_ui_mode_value
+    _formula_ui_mode_value = _parse_formula_ui_mode()
+
+
+def _formula_ui_mode():
+    global _formula_ui_mode_value
+    if _formula_ui_mode_value is None:
+        _reset_formula_ui_mode()
+    return _formula_ui_mode_value
+
+
+def _hide_all_floater_panels():
+    for panel in list(_doc_controllers.values()):
+        try:
+            if not panel._retired:
+                panel._hide_panel()
+                panel._input_bar_focused = False
+        except Exception:
+            pass
+
+
+def _use_formula_input_bar():
+    return _formula_ui_mode() == FORMULA_UI_INPUTBAR
+
 
 def _log_parse_level():
     raw = os.environ.get("LIKESHEETS_LOG", "info").strip().lower()
@@ -256,11 +297,20 @@ def _enum_vcl_windows(root, seen=None):
 
 # Calc grid sizing defaults.
 _FLOATER_MIN_WIDTH = 72
-_FLOATER_HEIGHT_PX = 24
+_FLOATER_HEIGHT_FACTOR = 1.8
+_FLOATER_MIN_HEIGHT_PX = 14
+_COL_AUTO = -1
+_DEFAULT_CELL_BG = 0xFFFFFF
+_DEFAULT_CELL_FG = 0x000000
+_DEFAULT_FONT_PT = 10.0
+_ROW_HEADER_PX_100 = 37
+_COL_HEADER_PX_100 = 20
 _KEY_RETURN = 1280
 _KEY_ESCAPE = 1281
 _KEY_F2 = 1282
 _VIEWPORT_WATCH_SEC = 0.2
+# Consecutive off-screen paints before steering to the formula bar (avoids one-frame flicker).
+_INPUT_BAR_OFF_SCREEN_FOCUS_STREAK = 2
 
 
 def _hundredth_mm_to_px(hmm):
@@ -270,21 +320,104 @@ def _hundredth_mm_to_px(hmm):
     return max(1, int(hmm * 96 / 2540))
 
 
-def _window_screen_origin(win):
-    """Sum parent offsets to approximate screen position."""
+def _px_to_hundredth_mm(px):
+    """Dialog control models use 1/100 mm (NOT pixels)."""
+    return max(1, int(round(px * 2540 / 96)))
+
+
+def _offset_in_parent_chain(win, ancestor):
+    """Pixel offset from *ancestor*'s origin to *win*'s origin (sum of getPosSize)."""
+    if win is None or ancestor is None or win is ancestor:
+        return 0, 0
     x = y = 0
-    while win is not None:
+    cur = win
+    while cur is not None and cur is not ancestor:
         try:
-            ps = win.getPosSize()
+            ps = cur.getPosSize()
             x += ps.X
             y += ps.Y
         except Exception:
             break
         try:
-            win = win.getParent()
+            cur = cur.getParent()
         except Exception:
             break
     return x, y
+
+
+def _window_screen_pos(win, rel_x=0, rel_y=0):
+    """Map window-relative pixels to screen pixels."""
+    if win is None:
+        return int(rel_x), int(rel_y)
+    try:
+        pt = win.convertPointToScreen(int(rel_x), int(rel_y))
+        return int(pt.X), int(pt.Y)
+    except Exception:
+        log.trace("panel", "convertPointToScreen failed")
+    ox, oy = 0, 0
+    cur = win
+    while cur is not None:
+        try:
+            ps = cur.getPosSize()
+            ox += ps.X
+            oy += ps.Y
+        except Exception:
+            break
+        try:
+            cur = cur.getParent()
+        except Exception:
+            break
+    return ox + int(rel_x), oy + int(rel_y)
+
+
+def _window_offset_in_ancestor(win, ancestor):
+    """Offset of *win*'s origin relative to *ancestor*'s origin (pixels)."""
+    if win is None or ancestor is None:
+        return 0, 0
+    if win is ancestor:
+        return 0, 0
+    wx, wy = _window_screen_pos(win, 0, 0)
+    ax, ay = _window_screen_pos(ancestor, 0, 0)
+    return wx - ax, wy - ay
+
+
+def _view_zoom_scale(controller):
+    try:
+        return max(0.25, int(controller.getPropertyValue("ZoomValue")) / 100.0)
+    except Exception:
+        return 1.0
+
+
+def _grid_header_inset_px(controller):
+    """Row/column header chrome inside the Calc grid view (scaled by zoom)."""
+    scale = _view_zoom_scale(controller)
+    return (
+        int(round(_ROW_HEADER_PX_100 * scale)),
+        int(round(_COL_HEADER_PX_100 * scale)),
+    )
+
+
+def _cell_origin_in_grid_px(sheet, vis, addr, hdr_x, hdr_y, grid_w, grid_h, cw, row_h):
+    """Top-left of *addr* within the grid view window (past row/col headers)."""
+    vis_col_w = _sum_col_widths_px(sheet, vis.StartColumn, vis.EndColumn + 1)
+    vis_row_h = _sum_row_heights_px(sheet, vis.StartRow, vis.EndRow + 1)
+    if addr.Column < vis.StartColumn:
+        cell_x = hdr_x
+    elif addr.Column > vis.EndColumn:
+        cell_x = hdr_x + max(0, vis_col_w - cw)
+    else:
+        cell_x = hdr_x + _sum_col_widths_px(sheet, vis.StartColumn, addr.Column)
+    if addr.Row < vis.StartRow:
+        cell_y = hdr_y
+    elif addr.Row > vis.EndRow:
+        cell_y = hdr_y + max(0, vis_row_h - row_h)
+    else:
+        cell_y = hdr_y + _sum_row_heights_px(sheet, vis.StartRow, addr.Row)
+    max_x = max(0, grid_w - cw)
+    max_y = max(0, grid_h - row_h)
+    cell_x = max(0, min(cell_x, max_x))
+    cell_y = max(0, min(cell_y, max_y))
+    return cell_x, cell_y
 
 
 def _col_width_px(sheet, col):
@@ -296,9 +429,92 @@ def _col_width_px(sheet, col):
 
 def _row_height_px(sheet, row):
     try:
-        return _hundredth_mm_to_px(sheet.getRows().getByIndex(row).Height) or _FLOATER_HEIGHT_PX
+        hmm = sheet.getRows().getByIndex(row).Height
+        px = _hundredth_mm_to_px(hmm)
+        if px > 0:
+            return px
     except Exception:
-        return _FLOATER_HEIGHT_PX
+        pass
+    return max(_FLOATER_MIN_HEIGHT_PX, int(round(_DEFAULT_FONT_PT * 96.0 / 72.0 * 1.2)) + 2)
+
+
+def _lo_color_int(value):
+    if value is None:
+        return None
+    try:
+        v = int(value)
+    except (TypeError, ValueError):
+        return None
+    if v < 0:
+        return None
+    return v & 0xFFFFFF
+
+
+def _cell_font_height_pt(cell):
+    try:
+        h = float(cell.CharHeight)
+        if h > 0:
+            return h
+    except Exception:
+        pass
+    return _DEFAULT_FONT_PT
+
+
+def _cell_font_name(cell):
+    try:
+        name = cell.CharFontName
+        if name:
+            return str(name)
+    except Exception:
+        pass
+    return "Liberation Sans"
+
+
+def _resolve_cell_back_color(cell, sheet, addr):
+    try:
+        c = _lo_color_int(cell.CellBackColor)
+        if c is not None:
+            return c
+    except Exception:
+        pass
+    for idx, getter in ((addr.Row, sheet.getRows), (addr.Column, sheet.getColumns)):
+        try:
+            line = getter().getByIndex(idx)
+            c = _lo_color_int(getattr(line, "CellBackColor", None))
+            if c is not None:
+                return c
+        except Exception:
+            pass
+    return _DEFAULT_CELL_BG
+
+
+def _resolve_cell_text_color(cell, sheet, addr):
+    try:
+        c = _lo_color_int(cell.CharColor)
+        if c is not None:
+            return c
+    except Exception:
+        pass
+    return _DEFAULT_CELL_FG
+
+
+def _floater_height_px(cell, sheet=None, row=None):
+    font_px = _cell_font_height_pt(cell) * 96.0 / 72.0
+    height = int(round(font_px * _FLOATER_HEIGHT_FACTOR)) + 2
+    if sheet is not None and row is not None:
+        row_h = _row_height_px(sheet, row)
+        height = max(height, int(round(row_h * 0.92)))
+    return max(_FLOATER_MIN_HEIGHT_PX, height)
+
+
+def _cell_floater_style(cell, sheet, addr):
+    return {
+        "bg": _resolve_cell_back_color(cell, sheet, addr),
+        "fg": _resolve_cell_text_color(cell, sheet, addr),
+        "font_height": _cell_font_height_pt(cell),
+        "font_name": _cell_font_name(cell),
+        "height_px": _floater_height_px(cell),
+    }
 
 
 def _sum_col_widths_px(sheet, col_start, col_end):
@@ -325,6 +541,33 @@ def _addr_same(a, b):
     return _addr_tuple(a) == _addr_tuple(b)
 
 
+def _find_calc_grid_window(comp):
+    """Grid pane under the frame: largest child, preferring lowest on screen."""
+    if comp is None:
+        return None
+    comp_sy = _window_screen_pos(comp, 0, 0)[1]
+    best = None
+    best_key = (-1, -1)
+    for win in _enum_vcl_windows(comp):
+        if win is comp:
+            continue
+        try:
+            ps = win.getPosSize()
+            area = ps.Width * ps.Height
+            if area < 10000:
+                continue
+            sy = _window_screen_pos(win, 0, 0)[1]
+            key = (area, sy - comp_sy)
+            if key > best_key:
+                best_key = key
+                best = win
+        except Exception:
+            pass
+    if best is not None:
+        return best
+    return _find_largest_vcl_window(comp)
+
+
 def _find_largest_vcl_window(root):
     """Best-effort Calc grid view window (largest descendant of component window)."""
     if root is None:
@@ -349,36 +592,103 @@ def _find_largest_vcl_window(root):
 
 
 def _panel_anchor_rect(ctrl, doc, addr):
-    """Screen position/size for floater at the cell (clamped to viewport edge if off-screen)."""
+    """Position/size for floater over *addr*, relative to the Calc component window.
+
+    Screen conversion (convertPointToScreen) is unreliable on some platforms
+    (returns ~0,45 for the grid). We parent the dialog to the component window
+    and place it with setPosSize in **parent-relative pixels**:
+      component_origin + grid_offset_in_component + cell_in_grid
+    """
     vis = ctrl.getVisibleRange()
     frame = ctrl.getFrame() if ctrl is not None else None
     comp = frame.getComponentWindow() if frame is not None else None
-    grid_win = _find_largest_vcl_window(comp) if comp is not None else None
-    if grid_win is None:
-        return 80, 80, 200, _FLOATER_HEIGHT_PX
-    sx, sy = _window_screen_origin(grid_win)
+    if comp is None:
+        return 80, 80, 200, max(_FLOATER_MIN_HEIGHT_PX, 16), None
+
+    grid_win = _find_calc_grid_window(comp) or comp
     ps = grid_win.getPosSize()
-    gw = max(_FLOATER_MIN_WIDTH, ps.Width)
-    gh = max(_FLOATER_HEIGHT_PX, ps.Height)
+    grid_w = max(_FLOATER_MIN_WIDTH, ps.Width)
+    grid_h = max(_FLOATER_MIN_HEIGHT_PX, ps.Height)
     sheet = doc.Sheets.getByIndex(addr.Sheet)
+    cell = sheet.getCellByPosition(addr.Column, addr.Row)
     cw = _col_width_px(sheet, addr.Column)
-    ch = max(_row_height_px(sheet, addr.Row), _FLOATER_HEIGHT_PX)
-    if vis.StartColumn <= addr.Column <= vis.EndColumn:
-        x = sx + _sum_col_widths_px(sheet, vis.StartColumn, addr.Column)
-    elif addr.Column < vis.StartColumn:
-        x = sx
-    else:
-        x = sx + gw - cw
-    if vis.StartRow <= addr.Row <= vis.EndRow:
-        y = sy + _sum_row_heights_px(sheet, vis.StartRow, addr.Row)
-    elif addr.Row < vis.StartRow:
-        y = sy
-    else:
-        y = sy + gh - ch
-    x = max(sx, min(x, sx + max(gw - cw, 0)))
-    y = max(sy, min(y, sy + max(gh - ch, 0)))
-    w = min(max(cw, _FLOATER_MIN_WIDTH), gw)
-    return int(x), int(y), int(w), int(ch)
+    row_h = _row_height_px(sheet, addr.Row)
+    ph = _floater_height_px(cell, sheet, addr.Row)
+    hdr_x, hdr_y = _grid_header_inset_px(ctrl)
+    cell_x, cell_y = _cell_origin_in_grid_px(
+        sheet, vis, addr, hdr_x, hdr_y, grid_w, grid_h, cw, row_h)
+    cell_y += max(0, (row_h - ph) // 2)
+    grid_ox, grid_oy = _offset_in_parent_chain(grid_win, comp)
+    rel_x = grid_ox + cell_x
+    rel_y = grid_oy + cell_y
+    w = min(max(cw, _FLOATER_MIN_WIDTH), grid_w)
+    log.info("panel",
+             "anchor %s vis=%s comp_rel=(%d,%d) grid_in_comp=(%d,%d) "
+             "cell_in_grid=(%d,%d) size_px=%dx%d hdr=(%d,%d)"
+             % (_format_addr(addr), _format_vis(vis), rel_x, rel_y,
+                grid_ox, grid_oy, cell_x, cell_y, w, ph, hdr_x, hdr_y))
+    return int(rel_x), int(rel_y), int(w), int(ph), comp
+
+
+def _edit_caret_to_end(edit):
+    """Place the text caret at the end of the floater edit line."""
+    if edit is None:
+        return
+    try:
+        text = edit.getText()
+        n = len(text)
+        sel = uno.createUnoStruct("com.sun.star.awt.Selection")
+        sel.Min = n
+        sel.Max = n
+        edit.setSelection(sel)
+    except Exception:
+        log.trace("panel", "caret-to-end failed")
+
+
+def _pos_size_flags():
+    try:
+        from com.sun.star.awt.PosSize import POS, SIZE
+        return int(POS) | int(SIZE)
+    except Exception:
+        return 3
+
+
+def _apply_window_pos_size(win, x, y, w, h):
+    if win is None:
+        return False
+    flags = _pos_size_flags()
+    try:
+        win.setPosSize(int(x), int(y), int(w), int(h), flags)
+        return True
+    except Exception:
+        log.trace("panel", "setPosSize failed on %r" % win)
+    return False
+
+
+def _place_floater_dialog(dialog, edit_control, x, y, w, h):
+    """Position/size in parent-relative pixels after createPeer."""
+    if dialog is None:
+        return
+    flags = _pos_size_flags()
+    hmm_w = _px_to_hundredth_mm(w)
+    hmm_h = _px_to_hundredth_mm(h)
+    try:
+        model = dialog.getModel()
+        model.PositionX = 0
+        model.PositionY = 0
+        model.Width = hmm_w
+        model.Height = hmm_h
+    except Exception:
+        pass
+    for win in (dialog.getPeer(), dialog):
+        if _apply_window_pos_size(win, x, y, w, h):
+            break
+    if edit_control is not None:
+        try:
+            ep = edit_control.getPeer()
+            _apply_window_pos_size(ep, 0, 0, w, h)
+        except Exception:
+            log.trace("panel", "edit peer setPosSize failed")
 
 
 def _key_code_from_event(event):
@@ -645,6 +955,23 @@ def _normalize_formula_text(text):
     return "=" + t
 
 
+def _focus_formula_input_line(ctx, controller, document, addr):
+    """Move the active in-cell edit to Calc's formula input bar (do not Cancel — that ends the edit)."""
+    if controller is None or addr is None:
+        return False
+    try:
+        cur = _cell_address(controller.getSelection())
+    except Exception:
+        cur = None
+    if not _addr_same(cur, addr):
+        _select_cell(controller, document, addr)
+    if _dispatch_uno_command(ctx, controller, ".uno:FocusInputLine"):
+        log.info("panel", "focused formula input bar for %s" % _format_addr(addr))
+        return True
+    log.warn("panel", "FocusInputLine failed for %s" % _format_addr(addr))
+    return False
+
+
 def _select_cell_below(controller, document, addr):
     """Move the cursor one row down (Calc Enter) without entering edit mode."""
     if controller is None or document is None or addr is None:
@@ -655,8 +982,11 @@ def _select_cell_below(controller, document, addr):
 
 
 def _leave_cell_after_commit(ctx, controller, document, addr):
-    """Leave the committed cell and clear in-cell edit chrome."""
-    _select_cell_below(controller, document, addr)
+    """Leave edit mode; keep selection on the committed cell (no blue edit chrome)."""
+    _detach_calc_from_edit(ctx, controller)
+    if addr is not None:
+        _select_cell(controller, document, addr)
+        _detach_calc_from_edit(ctx, controller)
     _invalidate_calc_view(controller)
 
 
@@ -688,7 +1018,7 @@ def _commit_formula_to_calc(ctx, controller, document, addr, text):
             document.calculateAll()
         except Exception:
             pass
-        _invalidate_calc_view(controller)
+        _leave_cell_after_commit(ctx, controller, document, addr)
         if _formulas_match(cell, text):
             log.info("panel", "committed %r to %s via EnterString"
                      % (text[:80], _format_addr(addr)))
@@ -824,7 +1154,7 @@ def _init_runtime():
     globals()["_FRAME_ACTION_NAMES"] = _FRAME_ACTION_NAMES
 
     class FormulaPanelController(object):
-        """Per Calc view: floating formula editor when the active cell leaves the viewport."""
+        """Per Calc document: off-screen formula editing (input bar or floater)."""
 
         def __init__(self, ctx, controller, minimal=False):
             self.ctx = ctx
@@ -862,6 +1192,9 @@ def _init_runtime():
             self._ref_pick_armed = False
             self._edit_cell_snapshot = None
             self._raise_gen = 0
+            self._input_bar_focused = False
+            self._off_screen_streak = 0
+            self._enter_cleanup_gen = 0
             self._minimal = minimal
             if not minimal:
                 self._attach()
@@ -1021,12 +1354,63 @@ def _init_runtime():
                     self.edit_control.setText(new_text)
                     self._syncing = False
                     self.edit_control.setFocus()
+                    _edit_caret_to_end(self.edit_control)
                 except Exception:
                     self._syncing = False
             log.info("panel", "appended %s to formula (now %r)" % (ref, new_text[:80]))
             self._restore_edit_cell_snapshot()
             self._schedule_raise_floater()
             return True
+
+        def _uses_input_bar(self):
+            return _use_formula_input_bar()
+
+        def _focus_input_bar_for_offscreen(self, controller=None):
+            if self._input_bar_focused:
+                return
+            ctrl = controller or self._effective_controller()
+            target = self._edit_target_addr() or self.active_addr
+            if ctrl is None or target is None:
+                return
+            self._hide_panel()
+            self._edit_addr = _copy_addr(target)
+            if _focus_formula_input_line(self.ctx, ctrl, self.document, target):
+                self._input_bar_focused = True
+                self._panel_state.set("inputbar", _format_addr(target))
+
+        def _clear_input_bar_steering(self, controller=None, *, restore_grid=False, end_edit=False):
+            """Stop steering to the formula bar without disturbing an in-progress edit."""
+            if not self._input_bar_focused:
+                return
+            self._input_bar_focused = False
+            self._off_screen_streak = 0
+            ctrl = controller or self._effective_controller()
+            if end_edit:
+                _detach_calc_from_edit(self.ctx, ctrl)
+            if restore_grid:
+                _focus_calc_view(ctrl)
+            self._panel_state.set("hidden", "formula bar steering ended")
+
+        def _finish_input_bar_edit(self):
+            """After Enter in the formula bar, let Calc commit then drop steering flags."""
+            self._enter_cleanup_gen += 1
+            gen = self._enter_cleanup_gen
+
+            def _later():
+                if gen != self._enter_cleanup_gen or self._retired:
+                    return
+                self._clear_input_bar_steering(end_edit=False)
+                self._cell_edit_active = False
+                self._edit_addr = None
+
+            threading.Timer(0.12, _later).start()
+
+        def _release_input_bar_focus(self, controller=None, *, restore_grid=False, end_edit=True):
+            if not self._input_bar_focused:
+                return
+            self._enter_cleanup_gen += 1
+            self._clear_input_bar_steering(
+                controller, restore_grid=restore_grid, end_edit=end_edit)
 
         def _floater_is_open(self):
             return self._floater_visible and self.dialog is not None
@@ -1250,6 +1634,8 @@ def _init_runtime():
                     log.debug("panel", "visible range changed (paint)")
                 if self._floater_is_open():
                     self._update_panel_visibility()
+                elif self._input_bar_focused and self._uses_input_bar():
+                    self._update_panel_visibility()
                 else:
                     self._update_active_cell()
                     self._update_panel_visibility()
@@ -1280,7 +1666,7 @@ def _init_runtime():
                 key = _document_key(doc)
                 if self is not _doc_controllers.get(key):
                     return
-                if self._floater_is_open():
+                if self._floater_is_open() and not self._uses_input_bar():
                     ctrl = self._effective_controller()
                     picked = None
                     if ctrl is not None:
@@ -1291,6 +1677,19 @@ def _init_runtime():
                     if self._try_formula_reference_pick(picked):
                         return
                     return
+                if self._input_bar_focused and self._uses_input_bar():
+                    ctrl = self._effective_controller()
+                    picked = None
+                    target = self._edit_target_addr()
+                    if ctrl is not None:
+                        try:
+                            picked = _cell_address(ctrl.getSelection())
+                        except Exception:
+                            pass
+                    if (picked is not None and target is not None
+                            and not _addr_same(picked, target)):
+                        self._release_input_bar_focus(
+                            ctrl, restore_grid=False, end_edit=False)
                 self._refresh_view()
             except Exception:
                 log.exception("panel", "selection failed")
@@ -1329,6 +1728,9 @@ def _init_runtime():
             except Exception:
                 pass
             if self._floater_is_open():
+                self._update_panel_visibility(ctrl)
+                return
+            if self._input_bar_focused and self._uses_input_bar():
                 self._update_panel_visibility(ctrl)
                 return
             self._update_active_cell(ctrl)
@@ -1386,10 +1788,11 @@ def _init_runtime():
         def _update_panel_visibility(self, controller=None):
             ctrl = controller or self._effective_controller()
             try:
-                if self._floater_is_open():
+                if self._floater_is_open() and not self._uses_input_bar():
                     return
                 if not self._should_track_cell():
                     self._hide_panel()
+                    self._release_input_bar_focus(ctrl)
                     self._panel_state.set("hidden", "not a formula cell")
                     log.debug("panel", "hidden: no formula/content at %s"
                               % _format_addr(self.active_addr))
@@ -1398,18 +1801,24 @@ def _init_runtime():
                     return
                 if not self._cell_edit_active:
                     self._hide_panel()
+                    self._release_input_bar_focus(ctrl)
                     self._panel_state.set("hidden", "not editing — press Enter or double-click cell")
                     return
                 target = self._edit_target_addr()
                 in_view = _cell_in_visible_range(ctrl, target)
                 vis = ctrl.getVisibleRange()
                 if in_view:
-                    if self._floater_is_open():
-                        return
+                    if not (self._uses_input_bar() and self._input_bar_focused):
+                        self._off_screen_streak = 0
                     self._hide_panel()
+                    if self._uses_input_bar() and self._input_bar_focused:
+                        pass
+                    elif self._input_bar_focused:
+                        self._release_input_bar_focus(
+                            ctrl, restore_grid=True, end_edit=True)
                     self._panel_state.set(
                         "hidden",
-                        "cell still visible — scroll formula cell off-screen for floating editor")
+                        "cell still visible — scroll formula cell off-screen for formula editor")
                     msg = "in-view|%s|%s" % (_format_addr(target), _format_vis(vis))
                     if msg != self._visibility_log:
                         self._visibility_log = msg
@@ -1420,12 +1829,21 @@ def _init_runtime():
                                  "the wheel — drag the scrollbar, or put the formula in a "
                                  "distant row (e.g. A1000) then scroll with the scrollbar")
                 else:
+                    self._off_screen_streak += 1
                     msg = "off-screen|%s|%s" % (_format_addr(target), _format_vis(vis))
                     if msg != self._visibility_log:
                         self._visibility_log = msg
-                        log.info("panel", "%s off-screen (viewport %s) — showing formula panel"
-                                 % (_format_addr(target), _format_vis(vis)))
-                    if not self._floater_is_open():
+                        if self._uses_input_bar():
+                            log.info("panel", "%s off-screen (viewport %s) — focusing formula input bar"
+                                     % (_format_addr(target), _format_vis(vis)))
+                        else:
+                            log.info("panel", "%s off-screen (viewport %s) — showing formula floater"
+                                     % (_format_addr(target), _format_vis(vis)))
+                    if self._uses_input_bar():
+                        if (self._off_screen_streak >= _INPUT_BAR_OFF_SCREEN_FOCUS_STREAK
+                                and not self._input_bar_focused):
+                            self._focus_input_bar_for_offscreen(ctrl)
+                    elif not self._floater_is_open():
                         self._show_panel(ctrl)
             finally:
                 self._sync_viewport_watch()
@@ -1545,6 +1963,10 @@ def _init_runtime():
             self._floater_key_handler = None
 
         def _show_panel(self, controller=None):
+            if _use_formula_input_bar():
+                log.debug("panel", "floating panel disabled (formula input bar mode)")
+                self._focus_input_bar_for_offscreen(controller)
+                return
             if self._floater_is_open():
                 return
             ctrl = controller or self._effective_controller()
@@ -1556,38 +1978,52 @@ def _init_runtime():
             self._snapshot_edit_cell()
             _select_cell(ctrl, self.document, self._edit_addr)
             _detach_calc_from_edit(self.ctx, ctrl)
-            px, py, pw, ph = _panel_anchor_rect(
+            px, py, pw, ph, parent_win = _panel_anchor_rect(
                 ctrl, self.document, self._edit_addr)
+            sheet = self.document.Sheets.getByIndex(self._edit_addr.Sheet)
+            cell = sheet.getCellByPosition(
+                self._edit_addr.Column, self._edit_addr.Row)
+            floater_style = _cell_floater_style(cell, sheet, self._edit_addr)
             log.info("panel", "creating formula floater for %s at %d,%d %dx%d"
                      % (_format_addr(self._edit_addr), px, py, pw, ph))
             try:
                 smgr = self.ctx.ServiceManager
                 dlg_model = smgr.createInstanceWithContext(
                     "com.sun.star.awt.UnoControlDialogModel", self.ctx)
-                dlg_model.PositionX = px
-                dlg_model.PositionY = py
-                dlg_model.Width = pw
-                dlg_model.Height = ph
+                dlg_model.PositionX = 0
+                dlg_model.PositionY = 0
+                dlg_model.Width = _px_to_hundredth_mm(pw)
+                dlg_model.Height = _px_to_hundredth_mm(ph)
                 dlg_model.Title = ""
                 dlg_model.Closeable = False
                 dlg_model.Moveable = False
                 dlg_model.Sizeable = False
-                dlg_model.DesktopAsParent = True
+                dlg_model.DesktopAsParent = False
                 try:
                     dlg_model.DefaultButton = 0
+                    dlg_model.BackgroundColor = floater_style["bg"]
                 except Exception:
                     pass
 
-                pad = 1
+                pad = 0
                 edit_model = dlg_model.createInstance(
                     "com.sun.star.awt.UnoControlEditModel")
                 edit_model.PositionX = pad
                 edit_model.PositionY = pad
-                edit_model.Width = max(8, pw - 2 * pad)
-                edit_model.Height = max(8, ph - 2 * pad)
+                edit_model.Width = max(8, _px_to_hundredth_mm(pw - 2 * pad))
+                edit_model.Height = max(8, _px_to_hundredth_mm(ph - 2 * pad))
                 edit_model.MultiLine = False
-                edit_model.Border = 1
+                edit_model.Border = 0
                 edit_model.Text = self.panel_text
+                edit_model.BackgroundColor = floater_style["bg"]
+                edit_model.TextColor = floater_style["fg"]
+                edit_model.FontHeight = floater_style["font_height"]
+                edit_model.FontName = floater_style["font_name"]
+                try:
+                    from com.sun.star.awt.VerticalAlign import MIDDLE
+                    edit_model.VerticalAlign = MIDDLE
+                except Exception:
+                    pass
                 dlg_model.insertByName("FormulaEdit", edit_model)
 
                 dialog = smgr.createInstanceWithContext(
@@ -1597,19 +2033,28 @@ def _init_runtime():
                 toolkit = smgr.createInstanceWithContext(
                     "com.sun.star.awt.Toolkit", self.ctx)
                 dialog.setVisible(False)
-                dialog.createPeer(toolkit, None)
+                parent_peer = None
+                if parent_win is not None:
+                    try:
+                        parent_peer = parent_win.getPeer()
+                    except Exception:
+                        log.trace("panel", "component getPeer failed")
+                dialog.createPeer(toolkit, parent_peer)
 
                 self.edit_control = dialog.getControl("FormulaEdit")
+                _place_floater_dialog(dialog, self.edit_control, px, py, pw, ph)
                 self._text_listener = _TextListener(self)
                 self._edit_key_listener = _EditKeyListener(self)
                 self.edit_control.addTextListener(self._text_listener)
                 self.edit_control.addKeyListener(self._edit_key_listener)
                 self._hook_floater_key_handler()
                 dialog.setVisible(True)
+                _place_floater_dialog(dialog, self.edit_control, px, py, pw, ph)
                 try:
                     self.edit_control.setFocus()
                 except Exception:
                     pass
+                _edit_caret_to_end(self.edit_control)
                 try:
                     dialog.toFront()
                 except Exception:
@@ -1743,19 +2188,34 @@ def _init_runtime():
             if self.panel._floater_is_open() or self.panel._committing:
                 return False
             code = _key_code_from_event(event)
+            if self.panel._input_bar_focused and self.panel._uses_input_bar():
+                if _is_escape_key(code):
+                    self.panel._user_dismissed = True
+                    self.panel._cell_edit_active = False
+                    self.panel._release_input_bar_focus(
+                        restore_grid=True, end_edit=True)
+                    self.panel._hide_panel()
+                elif _is_return_key(code):
+                    self.panel._finish_input_bar_edit()
+                self.panel._on_view_input("key")
+                return False
             if _is_edit_start_key(code):
                 self.panel._user_dismissed = False
                 if self.panel._should_track_cell():
                     self.panel._cell_edit_active = True
                     log.debug("panel", "edit session started (key %d)" % code)
             elif _is_escape_key(code):
+                self.panel._user_dismissed = True
                 self.panel._cell_edit_active = False
+                if self.panel._input_bar_focused:
+                    self.panel._release_input_bar_focus(
+                        restore_grid=True, end_edit=True)
                 self.panel._hide_panel()
             self.panel._on_view_input("key")
             return False
 
         def mousePressed(self, event):
-            if self.panel._floater_is_open():
+            if self.panel._floater_is_open() and not self.panel._uses_input_bar():
                 if self.panel._ref_pick_mode():
                     self.panel._ref_pick_armed = True
                 return False
@@ -1763,7 +2223,7 @@ def _init_runtime():
             return False
 
         def mouseReleased(self, event):
-            if self.panel._floater_is_open():
+            if self.panel._floater_is_open() and not self.panel._uses_input_bar():
                 if self.panel._ref_pick_armed:
                     self.panel._ref_pick_armed = False
                 ctrl = self.panel._effective_controller()
@@ -1998,7 +2458,13 @@ def _apply_calc_input_defaults(ctx):
         access.setPropertyValue("ShowReference", True)
         access.commitChanges()
         _config_applied = True
+        _reset_formula_ui_mode()
+        mode = _formula_ui_mode()
         log.info("config", "Calc Input defaults applied (SwitchToEditMode, ShowReference)")
+        if mode == FORMULA_UI_FLOATER:
+            log.info("config", "off-screen formula editor: floating panel (LIKESHEETS_FORMULA_UI=floater)")
+        else:
+            log.info("config", "off-screen formula editor: formula input bar (default; unset LIKESHEETS_FORMULA_UI)")
     except Exception:
         log.exception("config", "Calc Input defaults failed")
 
@@ -2298,6 +2764,7 @@ def _attach_from_job_environment(ctx, env):
 def _run_job(ctx, args):
     _init_runtime()
     log.init(ctx)
+    _reset_formula_ui_mode()
     env = _parse_job_environment(args)
     log.info("job", "LikeSheetsJob.execute() event=%r" % (env.get("EventName"),))
     try:
@@ -2305,7 +2772,10 @@ def _run_job(ctx, args):
         if not _desktop_hooked:
             _hook_desktop(ctx)
         _attach_from_job_environment(ctx, env)
-        log.info("job", "done attached_views=%d" % len(_doc_controllers))
+        if _use_formula_input_bar():
+            _hide_all_floater_panels()
+        log.info("job", "done attached_views=%d formula_ui=%s"
+                 % (len(_doc_controllers), _formula_ui_mode()))
         log.info("job", "LikeSheetsJob.execute() finished ok")
     except Exception:
         log.exception("job", "LikeSheetsJob.execute() failed")

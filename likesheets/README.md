@@ -12,7 +12,8 @@ Google Sheets–like Calc UX for **stock** LibreOffice (install as an extension;
 | Ctrl+Shift+V → Paste values only | Accelerator swap |
 | Backspace → clear contents | Accelerator swap |
 | Delete → delete/clear dialog | Accelerator swap |
-| Floating formula editor | Python UNO panel when the active cell scrolls off-screen |
+| Floating formula editor | Optional: `LIKESHEETS_FORMULA_UI=floater` (legacy) |
+| Off-screen formula editing | **Default:** focus the built-in formula input bar when the cell leaves the viewport (`LIKESHEETS_FORMULA_UI=inputbar`) |
 
 ## Build
 
@@ -43,6 +44,7 @@ LikeSheets logs to **stderr** (run Calc from a terminal to see output). Control 
 |----------|--------|---------|
 | `LIKESHEETS_LOG` | `error`, `warn`, `info`, `debug`, `trace` | `info` |
 | `LIKESHEETS_LOG_FILE` | path to a log file | (none; at `debug`/`trace` also writes `~/.config/libreoffice/4/user/likesheets.log` if that directory exists) |
+| `LIKESHEETS_FORMULA_UI` | unset or any value except `floater` → **input bar**; `floater` only → floating panel | (unset) |
 
 Example (verbose, from a local build):
 
@@ -66,7 +68,7 @@ Look for lines prefixed with `LikeSheets:`. Useful tags: `hook`, `attach`, `pane
 | **Ctrl+V** after copy | Paste Special dialog |
 | **Backspace** | Clears contents (no dialog) |
 | **Delete** | Delete/clear dialog |
-| Select a formula cell, scroll so the cell is fully off-screen | Floating **LikeSheets formula** panel (not shown while the cell is still visible) |
+| Select a formula cell, scroll so the cell is fully off-screen | Formula **input bar** receives focus (default); full formula shown in the bar. Set `LIKESHEETS_FORMULA_UI=floater` to use the floating panel instead. |
 
 ## Uninstall
 
