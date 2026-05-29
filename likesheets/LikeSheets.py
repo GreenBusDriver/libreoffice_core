@@ -12,7 +12,6 @@ from __future__ import print_function
 
 import os
 import sys
-import threading
 import time
 import traceback
 from datetime import datetime
@@ -350,20 +349,30 @@ def _panel_anchor_rect(ctrl, doc, addr):
 
 
 def _key_code_from_event(event):
+    """Normalize KeyEvent.KeyCode (int or pyuno enum with .real)."""
     kc = event.KeyCode
     if isinstance(kc, int):
         return kc
+    for attr in ("real", "value"):
+        val = getattr(kc, attr, None)
+        if val is not None:
+            try:
+                return int(val)
+            except (TypeError, ValueError):
+                pass
     try:
         return int(kc)
     except (TypeError, ValueError):
         pass
-    val = getattr(kc, "value", None)
-    if val is not None:
-        try:
-            return int(val)
-        except (TypeError, ValueError):
-            pass
     return -1
+
+
+def _is_return_key(code):
+    return code in (_KEY_RETURN, 13)
+
+
+def _is_escape_key(code):
+    return code in (_KEY_ESCAPE, 27)
 
 
 def _init_runtime():
@@ -373,7 +382,7 @@ def _init_runtime():
     global XTextListener, XWindowListener, XPaintListener
     global XViewPane, XModifyListener, XSelectionChangeListener
     global _FRAME_ACTION_NAMES
-    global _TextListener, _EditKeyListener, _PaintListener
+    global _TextListener, _EditKeyListener, _FloaterKeyHandler, _PaintListener
     global _SelectionListener, _ModifyListener, FormulaPanelController
     global _CalcFrameListener, _DocumentEventListener, _ViewScrollHandler
     if _runtime_ready:
@@ -411,14 +420,17 @@ def _init_runtime():
             self.panel_text = ""
             self.dialog = None
             self.edit_control = None
+            self._text_listener = None
+            self._edit_key_listener = None
+            self._floater_key_handler = None
             self._syncing = False
+            self._floater_visible = False
+            self._user_dismissed = False
             self._selection_listener = None
             self._modify_listener = None
             self._paint_listener = None
             self._paint_windows = []
             self._input_handler = None
-            self._poll_stop = None
-            self._poll_thread = None
             self._last_visible_key = None
             self._visibility_log = ""
             self._panel_state = log.StateTracker("panel", "hidden")
@@ -470,37 +482,10 @@ def _init_runtime():
                 self._modify_listener = None
             self._hook_paint_listener()
             self._hook_input_handler()
-            self._start_viewport_poll()
             self._refresh_view()
 
-        def _start_viewport_poll(self):
-            """Mouse wheel does not reach our handlers; poll while a formula cell is tracked."""
-            if self._poll_thread is not None:
-                return
-            self._poll_stop = threading.Event()
-            panel = self
-
-            def poll_loop():
-                while not panel._poll_stop.wait(_VIEWPORT_POLL_SEC):
-                    if panel._retired or panel.document is None:
-                        continue
-                    if panel.active_addr is None and not _panel_always_visible():
-                        continue
-                    try:
-                        panel._refresh_view()
-                    except Exception:
-                        log.exception("panel", "viewport poll refresh failed")
-
-            self._poll_thread = threading.Thread(
-                target=poll_loop, name="LikeSheetsViewportPoll", daemon=True)
-            self._poll_thread.start()
-            log.debug("panel", "viewport poll started (%.0fms)" % (_VIEWPORT_POLL_SEC * 1000))
-
-        def _stop_viewport_poll(self):
-            if self._poll_stop is not None:
-                self._poll_stop.set()
-            self._poll_stop = None
-            self._poll_thread = None
+        def _floater_is_open(self):
+            return self._floater_visible and self.dialog is not None
 
         def _remove_listeners(self):
             if self._selection_listener is not None and self.controller is not None:
@@ -525,7 +510,7 @@ def _init_runtime():
             self._paint_listener = None
             self._paint_windows = []
             self._remove_input_handler()
-            self._stop_viewport_poll()
+            self._hide_panel()
 
         def retire(self):
             """Stop using this panel without removing listeners (safe in UNO callbacks)."""
@@ -700,8 +685,10 @@ def _init_runtime():
                 self._hide_panel()
                 self._panel_state.set("hidden", "no selection")
                 return
-            if self.active_addr != addr and self.dialog is not None:
-                self._hide_panel()
+            if self.active_addr != addr:
+                self._user_dismissed = False
+                if self._floater_is_open():
+                    self._hide_panel()
             self.active_addr = addr
             try:
                 cell = self._cell(addr)
@@ -730,12 +717,15 @@ def _init_runtime():
                 log.debug("panel", "hidden: no formula/content at %s"
                           % _format_addr(self.active_addr))
                 return
+            if self._user_dismissed:
+                return
             if _panel_always_visible():
-                if self.dialog is None:
+                if not self._floater_is_open():
                     log.info("panel", "LIKESHEETS_PANEL_ALWAYS — showing floater for %s"
                              % _format_addr(self.active_addr))
                     self._show_panel(ctrl)
-                self._refresh_panel_text()
+                else:
+                    self._refresh_panel_text()
                 return
             in_view = _cell_in_visible_range(ctrl, self.active_addr)
             vis = ctrl.getVisibleRange()
@@ -813,12 +803,45 @@ def _init_runtime():
                 log.exception("panel", "commit to cell failed")
 
         def _commit_panel_and_close(self):
+            if not self._floater_is_open():
+                return
+            text = self.panel_text
             if self.edit_control is not None:
-                self._commit_to_cell(self.edit_control.getText())
+                try:
+                    text = self.edit_control.getText()
+                except Exception:
+                    pass
+            self._user_dismissed = True
+            self._commit_to_cell(text)
             self._hide_panel()
+            log.info("panel", "formula floater committed and closed")
+
+        def _hook_floater_key_handler(self):
+            ctrl = self._effective_controller()
+            if ctrl is None or not hasattr(ctrl, "addKeyHandler"):
+                return
+            try:
+                self._floater_key_handler = _FloaterKeyHandler(self)
+                ctrl.addKeyHandler(self._floater_key_handler)
+            except Exception:
+                log.exception("panel", "floater key handler attach failed")
+                self._floater_key_handler = None
+
+        def _remove_floater_key_handler(self):
+            ctrl = self.controller
+            handler = self._floater_key_handler
+            if ctrl is None or handler is None:
+                self._floater_key_handler = None
+                return
+            try:
+                if hasattr(ctrl, "removeKeyHandler"):
+                    ctrl.removeKeyHandler(handler)
+            except Exception:
+                log.exception("panel", "floater key handler remove failed")
+            self._floater_key_handler = None
 
         def _show_panel(self, controller=None):
-            if self.dialog is not None:
+            if self._floater_is_open():
                 return
             ctrl = controller or self._effective_controller()
             if ctrl is None or self.active_addr is None or self.document is None:
@@ -862,8 +885,11 @@ def _init_runtime():
                 dialog.createPeer(toolkit, None)
 
                 self.edit_control = dialog.getControl("FormulaEdit")
-                self.edit_control.addTextListener(_TextListener(self))
-                self.edit_control.addKeyListener(_EditKeyListener(self))
+                self._text_listener = _TextListener(self)
+                self._edit_key_listener = _EditKeyListener(self)
+                self.edit_control.addTextListener(self._text_listener)
+                self.edit_control.addKeyListener(self._edit_key_listener)
+                self._hook_floater_key_handler()
                 dialog.setVisible(True)
                 try:
                     self.edit_control.setFocus()
@@ -874,26 +900,50 @@ def _init_runtime():
                 except Exception:
                     log.exception("panel", "dialog.toFront failed")
                 self.dialog = dialog
+                self._floater_visible = True
                 self._panel_state.set("shown", _format_addr(self.active_addr))
                 log.info("panel", "formula floater visible")
             except Exception:
                 log.exception("panel", "show panel failed")
+                self._floater_visible = False
                 self.dialog = None
                 self.edit_control = None
+                self._text_listener = None
+                self._edit_key_listener = None
+                self._remove_floater_key_handler()
                 self._panel_state.set("hidden", "show failed")
 
         def _hide_panel(self):
-            if self.dialog is None:
+            if not self._floater_visible and self.dialog is None:
                 return
             log.debug("panel", "hiding formula floater")
             dlg = self.dialog
+            edit = self.edit_control
+            self._floater_visible = False
             self.dialog = None
             self.edit_control = None
-            try:
-                dlg.setVisible(False)
-                dlg.dispose()
-            except Exception:
-                log.exception("panel", "hide panel failed")
+            text_l = self._text_listener
+            key_l = self._edit_key_listener
+            self._text_listener = None
+            self._edit_key_listener = None
+            self._remove_floater_key_handler()
+            if edit is not None:
+                try:
+                    if text_l is not None:
+                        edit.removeTextListener(text_l)
+                except Exception:
+                    pass
+                try:
+                    if key_l is not None:
+                        edit.removeKeyListener(key_l)
+                except Exception:
+                    pass
+            if dlg is not None:
+                try:
+                    dlg.setVisible(False)
+                    dlg.dispose()
+                except Exception:
+                    log.exception("panel", "hide panel failed")
 
 
     class _TextListener(unohelper.Base, XTextListener):
@@ -915,13 +965,47 @@ def _init_runtime():
 
         def keyPressed(self, event):
             code = _key_code_from_event(event)
-            if code == _KEY_RETURN:
+            if _is_return_key(code):
                 self.panel._commit_panel_and_close()
-            elif code == _KEY_ESCAPE:
+            elif _is_escape_key(code):
+                self.panel._user_dismissed = True
                 self.panel._hide_panel()
 
         def keyReleased(self, event):
+            code = _key_code_from_event(event)
+            if _is_return_key(code):
+                self.panel._commit_panel_and_close()
+
+        def disposing(self, event):
             pass
+
+
+    class _FloaterKeyHandler(unohelper.Base, XKeyHandler):
+        """Catch Return/Esc on the Calc controller while the floater is open."""
+
+        def __init__(self, panel):
+            self.panel = panel
+
+        def keyPressed(self, event):
+            if not self.panel._floater_is_open():
+                return False
+            code = _key_code_from_event(event)
+            if _is_return_key(code):
+                self.panel._commit_panel_and_close()
+                return True
+            if _is_escape_key(code):
+                self.panel._user_dismissed = True
+                self.panel._hide_panel()
+                return True
+            return False
+
+        def keyReleased(self, event):
+            if not self.panel._floater_is_open():
+                return False
+            if _is_return_key(_key_code_from_event(event)):
+                self.panel._commit_panel_and_close()
+                return True
+            return False
 
         def disposing(self, event):
             pass
@@ -1070,6 +1154,7 @@ def _init_runtime():
     g = globals()
     g["_TextListener"] = _TextListener
     g["_EditKeyListener"] = _EditKeyListener
+    g["_FloaterKeyHandler"] = _FloaterKeyHandler
     g["_PaintListener"] = _PaintListener
     g["_SelectionListener"] = _SelectionListener
     g["_ModifyListener"] = _ModifyListener
@@ -1102,9 +1187,6 @@ _document_listeners = {}
 _frames_with_listener = set()
 
 _FRAME_ACTION_NAMES = None  # set in _init_runtime()
-
-_VIEWPORT_POLL_SEC = 0.2
-
 
 def _panel_always_visible():
     """Debug: LIKESHEETS_PANEL_ALWAYS=1 shows the panel for any tracked formula cell."""
