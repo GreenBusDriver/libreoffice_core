@@ -254,6 +254,118 @@ def _enum_vcl_windows(root, seen=None):
             pass
 
 
+# Calc client chrome inside the frame container (row/col headers, approx. pixels).
+_GRID_COL_HEADER_PX = 46
+_GRID_ROW_HEADER_PX = 68
+_FLOATER_MIN_WIDTH = 72
+_FLOATER_HEIGHT_PX = 24
+_KEY_RETURN = 1280
+_KEY_ESCAPE = 1281
+
+
+def _hundredth_mm_to_px(hmm):
+    """Table column/row sizes use 1/100 mm."""
+    if hmm is None or hmm <= 0:
+        return 0
+    return max(1, int(hmm * 96 / 2540))
+
+
+def _window_screen_origin(win):
+    """Sum parent offsets to approximate screen position."""
+    x = y = 0
+    while win is not None:
+        try:
+            ps = win.getPosSize()
+            x += ps.X
+            y += ps.Y
+        except Exception:
+            break
+        try:
+            win = win.getParent()
+        except Exception:
+            break
+    return x, y
+
+
+def _col_width_px(sheet, col):
+    try:
+        return _hundredth_mm_to_px(sheet.getColumns().getByIndex(col).Width) or 80
+    except Exception:
+        return 80
+
+
+def _row_height_px(sheet, row):
+    try:
+        return _hundredth_mm_to_px(sheet.getRows().getByIndex(row).Height) or _FLOATER_HEIGHT_PX
+    except Exception:
+        return _FLOATER_HEIGHT_PX
+
+
+def _sum_col_widths_px(sheet, col_start, col_end):
+    total = 0
+    for col in range(col_start, col_end):
+        total += _col_width_px(sheet, col)
+    return total
+
+
+def _sum_row_heights_px(sheet, row_start, row_end):
+    total = 0
+    for row in range(row_start, row_end):
+        total += _row_height_px(sheet, row)
+    return total
+
+
+def _panel_anchor_rect(ctrl, doc, addr):
+    """Screen position/size for a cell-sized floater at the viewport edge."""
+    vis = ctrl.getVisibleRange()
+    frame = ctrl.getFrame() if ctrl is not None else None
+    comp = frame.getContainerWindow() if frame is not None else None
+    if comp is None:
+        return 80, 80, 200, _FLOATER_HEIGHT_PX
+    sx, sy = _window_screen_origin(comp)
+    ps = comp.getPosSize()
+    gx = sx + _GRID_COL_HEADER_PX
+    gy = sy + _GRID_ROW_HEADER_PX
+    gw = max(_FLOATER_MIN_WIDTH, ps.Width - _GRID_COL_HEADER_PX - 8)
+    gh = max(_FLOATER_HEIGHT_PX, ps.Height - _GRID_ROW_HEADER_PX - 8)
+    sheet = doc.Sheets.getByIndex(addr.Sheet)
+    cw = _col_width_px(sheet, addr.Column)
+    ch = max(_row_height_px(sheet, addr.Row), _FLOATER_HEIGHT_PX)
+    if vis.StartColumn <= addr.Column <= vis.EndColumn:
+        x = gx + _sum_col_widths_px(sheet, vis.StartColumn, addr.Column)
+    elif addr.Column < vis.StartColumn:
+        x = gx
+    else:
+        x = gx + gw - cw
+    if vis.StartRow <= addr.Row <= vis.EndRow:
+        y = gy + _sum_row_heights_px(sheet, vis.StartRow, addr.Row)
+    elif addr.Row < vis.StartRow:
+        y = gy
+    else:
+        y = gy + gh - ch
+    x = max(gx, min(x, gx + gw - cw))
+    y = max(gy, min(y, gy + gh - ch))
+    w = min(max(cw, _FLOATER_MIN_WIDTH), gw)
+    return int(x), int(y), int(w), int(ch)
+
+
+def _key_code_from_event(event):
+    kc = event.KeyCode
+    if isinstance(kc, int):
+        return kc
+    try:
+        return int(kc)
+    except (TypeError, ValueError):
+        pass
+    val = getattr(kc, "value", None)
+    if val is not None:
+        try:
+            return int(val)
+        except (TypeError, ValueError):
+            pass
+    return -1
+
+
 def _init_runtime():
     """Import com.sun.star and define listener classes (pythonloader component module only)."""
     global _runtime_ready
@@ -261,14 +373,14 @@ def _init_runtime():
     global XTextListener, XWindowListener, XPaintListener
     global XViewPane, XModifyListener, XSelectionChangeListener
     global _FRAME_ACTION_NAMES
-    global _TextListener, _DialogWindowListener, _PaintListener
+    global _TextListener, _EditKeyListener, _PaintListener
     global _SelectionListener, _ModifyListener, FormulaPanelController
     global _CalcFrameListener, _DocumentEventListener, _ViewScrollHandler
     if _runtime_ready:
         return
 
     from com.sun.star.awt import XTextListener, XWindowListener, XPaintListener
-    from com.sun.star.awt import XKeyHandler, XMouseClickHandler
+    from com.sun.star.awt import XKeyHandler, XKeyListener, XMouseClickHandler
     from com.sun.star.frame import XController, XFrame, XFrameActionListener
     FrameAction = _FrameActionValues
     from com.sun.star.sheet import XViewPane
@@ -588,6 +700,8 @@ def _init_runtime():
                 self._hide_panel()
                 self._panel_state.set("hidden", "no selection")
                 return
+            if self.active_addr != addr and self.dialog is not None:
+                self._hide_panel()
             self.active_addr = addr
             try:
                 cell = self._cell(addr)
@@ -617,9 +731,10 @@ def _init_runtime():
                           % _format_addr(self.active_addr))
                 return
             if _panel_always_visible():
-                log.info("panel", "LIKESHEETS_PANEL_ALWAYS — showing panel for %s"
-                         % _format_addr(self.active_addr))
-                self._show_panel()
+                if self.dialog is None:
+                    log.info("panel", "LIKESHEETS_PANEL_ALWAYS — showing floater for %s"
+                             % _format_addr(self.active_addr))
+                    self._show_panel(ctrl)
                 self._refresh_panel_text()
                 return
             in_view = _cell_in_visible_range(ctrl, self.active_addr)
@@ -644,7 +759,7 @@ def _init_runtime():
                     self._visibility_log = msg
                     log.info("panel", "%s off-screen (viewport %s) — showing formula panel"
                              % (_format_addr(self.active_addr), _format_vis(vis)))
-                self._show_panel()
+                self._show_panel(ctrl)
                 self._refresh_panel_text()
 
         def _cell_has_content(self, addr):
@@ -697,30 +812,43 @@ def _init_runtime():
             except Exception:
                 log.exception("panel", "commit to cell failed")
 
-        def _show_panel(self):
+        def _commit_panel_and_close(self):
+            if self.edit_control is not None:
+                self._commit_to_cell(self.edit_control.getText())
+            self._hide_panel()
+
+        def _show_panel(self, controller=None):
             if self.dialog is not None:
                 return
-            log.info("panel", "creating formula dialog for %s" % _format_addr(self.active_addr))
+            ctrl = controller or self._effective_controller()
+            if ctrl is None or self.active_addr is None or self.document is None:
+                return
+            px, py, pw, ph = _panel_anchor_rect(ctrl, self.document, self.active_addr)
+            log.info("panel", "creating formula floater for %s at %d,%d %dx%d"
+                     % (_format_addr(self.active_addr), px, py, pw, ph))
             try:
                 smgr = self.ctx.ServiceManager
                 dlg_model = smgr.createInstanceWithContext(
                     "com.sun.star.awt.UnoControlDialogModel", self.ctx)
-                dlg_model.PositionX = 80
-                dlg_model.PositionY = 80
-                dlg_model.Width = 480
-                dlg_model.Height = 88
-                dlg_model.Title = "LikeSheets formula"
-                dlg_model.Closeable = True
-                dlg_model.Moveable = True
-                dlg_model.Sizeable = True
+                dlg_model.PositionX = px
+                dlg_model.PositionY = py
+                dlg_model.Width = pw
+                dlg_model.Height = ph
+                dlg_model.Title = ""
+                dlg_model.Closeable = False
+                dlg_model.Moveable = False
+                dlg_model.Sizeable = False
+                dlg_model.DesktopAsParent = True
 
+                pad = 1
                 edit_model = dlg_model.createInstance(
                     "com.sun.star.awt.UnoControlEditModel")
-                edit_model.PositionX = 8
-                edit_model.PositionY = 8
-                edit_model.Width = 460
-                edit_model.Height = 56
-                edit_model.MultiLine = True
+                edit_model.PositionX = pad
+                edit_model.PositionY = pad
+                edit_model.Width = max(8, pw - 2 * pad)
+                edit_model.Height = max(8, ph - 2 * pad)
+                edit_model.MultiLine = False
+                edit_model.Border = 1
                 edit_model.Text = self.panel_text
                 dlg_model.insertByName("FormulaEdit", edit_model)
 
@@ -730,37 +858,24 @@ def _init_runtime():
 
                 toolkit = smgr.createInstanceWithContext(
                     "com.sun.star.awt.Toolkit", self.ctx)
-                parent_peer = None
-                ctrl = self._effective_controller()
-                if ctrl is not None:
-                    try:
-                        frame = ctrl.getFrame()
-                        if frame is not None:
-                            for win in (frame.getContainerWindow(),
-                                        frame.getComponentWindow()):
-                                if win is None:
-                                    continue
-                                peer = win.getPeer()
-                                if peer is not None:
-                                    parent_peer = peer
-                                    break
-                    except Exception:
-                        log.exception("panel", "frame parent peer failed")
-                if parent_peer is None:
-                    parent_peer = toolkit.getDesktopWindow()
-                dialog.createPeer(toolkit, parent_peer)
+                dialog.setVisible(False)
+                dialog.createPeer(toolkit, None)
 
                 self.edit_control = dialog.getControl("FormulaEdit")
                 self.edit_control.addTextListener(_TextListener(self))
-                dialog.addWindowListener(_DialogWindowListener(self))
+                self.edit_control.addKeyListener(_EditKeyListener(self))
                 dialog.setVisible(True)
+                try:
+                    self.edit_control.setFocus()
+                except Exception:
+                    pass
                 try:
                     dialog.toFront()
                 except Exception:
                     log.exception("panel", "dialog.toFront failed")
                 self.dialog = dialog
                 self._panel_state.set("shown", _format_addr(self.active_addr))
-                log.info("panel", "formula dialog visible")
+                log.info("panel", "formula floater visible")
             except Exception:
                 log.exception("panel", "show panel failed")
                 self.dialog = None
@@ -770,14 +885,15 @@ def _init_runtime():
         def _hide_panel(self):
             if self.dialog is None:
                 return
-            log.debug("panel", "hiding formula dialog")
-            try:
-                self.dialog.setVisible(False)
-                self.dialog.dispose()
-            except Exception:
-                log.exception("panel", "hide panel failed")
+            log.debug("panel", "hiding formula floater")
+            dlg = self.dialog
             self.dialog = None
             self.edit_control = None
+            try:
+                dlg.setVisible(False)
+                dlg.dispose()
+            except Exception:
+                log.exception("panel", "hide panel failed")
 
 
     class _TextListener(unohelper.Base, XTextListener):
@@ -793,25 +909,22 @@ def _init_runtime():
             pass
 
 
-    class _DialogWindowListener(unohelper.Base, XWindowListener):
+    class _EditKeyListener(unohelper.Base, XKeyListener):
         def __init__(self, panel):
             self.panel = panel
 
-        def windowShown(self, event):
-            log.trace("dialog", "windowShown")
+        def keyPressed(self, event):
+            code = _key_code_from_event(event)
+            if code == _KEY_RETURN:
+                self.panel._commit_panel_and_close()
+            elif code == _KEY_ESCAPE:
+                self.panel._hide_panel()
 
-        def windowHidden(self, event):
-            log.trace("dialog", "windowHidden")
-
-        def windowResized(self, event):
-            pass
-
-        def windowMoved(self, event):
+        def keyReleased(self, event):
             pass
 
         def disposing(self, event):
-            log.debug("dialog", "dialog disposing — hiding panel")
-            self.panel._hide_panel()
+            pass
 
 
     class _ViewScrollHandler(unohelper.Base, XKeyHandler, XMouseClickHandler):
@@ -956,7 +1069,7 @@ def _init_runtime():
 
     g = globals()
     g["_TextListener"] = _TextListener
-    g["_DialogWindowListener"] = _DialogWindowListener
+    g["_EditKeyListener"] = _EditKeyListener
     g["_PaintListener"] = _PaintListener
     g["_SelectionListener"] = _SelectionListener
     g["_ModifyListener"] = _ModifyListener
