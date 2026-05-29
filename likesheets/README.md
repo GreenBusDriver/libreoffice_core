@@ -31,7 +31,30 @@ Produces `LikeSheets-1.0.0.oxt`.
 
 1. Quit LibreOffice (recommended).
 2. Open Calc → **Tools → Extensions…** → **Add…** → select `LikeSheets-1.0.0.oxt`.
-3. Restart when prompted.
+3. **Restart LibreOffice** when prompted (required for accelerators and the startup job).
+
+If you had an older LikeSheets installed, remove it first, restart, then install the new `.oxt` so registry merges apply cleanly.
+
+## Debugging / logs
+
+LikeSheets logs to **stderr** (run Calc from a terminal to see output). Control verbosity with environment variables:
+
+| Variable | Values | Default |
+|----------|--------|---------|
+| `LIKESHEETS_LOG` | `error`, `warn`, `info`, `debug`, `trace` | `info` |
+| `LIKESHEETS_LOG_FILE` | path to a log file | (none; at `debug`/`trace` also writes `~/.config/libreoffice/4/user/likesheets.log` if that directory exists) |
+
+Example (verbose, from a local build):
+
+```bash
+export LIKESHEETS_LOG=debug
+export LIKESHEETS_LOG_FILE=$HOME/likesheets-debug.log
+~/repos/libreoffice/instdir/program/scalc
+```
+
+Look for lines prefixed with `LikeSheets:`. Useful tags: `hook`, `attach`, `panel`, `visibility`, `frame`, `job`.
+
+`LikeSheets.py` is the single registered Python module. Only `unohelper` and `XJob` are imported at extension install time; all other `com.sun.star` imports and listener classes are initialized in `_init_runtime()` when the startup job runs (pythonloader only wires UNO imports for the component module, not separate `pythonpath/` files).
 
 ## Verify
 
@@ -43,7 +66,7 @@ Produces `LikeSheets-1.0.0.oxt`.
 | **Ctrl+V** after copy | Paste Special dialog |
 | **Backspace** | Clears contents (no dialog) |
 | **Delete** | Delete/clear dialog |
-| Edit a formula, scroll cell off-screen | Floating **LikeSheets formula** panel |
+| Select a formula cell, scroll so the cell is fully off-screen | Floating **LikeSheets formula** panel (not shown while the cell is still visible) |
 
 ## Uninstall
 

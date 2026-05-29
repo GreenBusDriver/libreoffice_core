@@ -8,17 +8,16 @@
       <prop oor:name="Service" oor:type="xs:string">
         <value>org.likesheets.LikeSheetsJob</value>
       </prop>
+      <prop oor:name="Context" oor:type="xs:string">
+        <value>com.sun.star.sheet.SpreadsheetDocument</value>
+      </prop>
     </node>
   </node>
   <node oor:name="Events">
-    <node oor:name="onFirstVisibleTask" oor:op="fuse">
+    <!-- Run when a Calc document opens — not at app startup (blocks UI / breaks install). -->
+    <node oor:name="onDocumentOpened" oor:op="fuse">
       <node oor:name="JobList">
-        <node oor:name="LikeSheetsStartup" oor:op="fuse"/>
-      </node>
-    </node>
-    <node oor:name="OnLoad" oor:op="fuse">
-      <node oor:name="JobList">
-        <node oor:name="LikeSheetsStartup" oor:op="fuse"/>
+        <node oor:name="LikeSheetsStartup" oor:op="replace"/>
       </node>
     </node>
   </node>
