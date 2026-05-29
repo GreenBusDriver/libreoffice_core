@@ -3310,6 +3310,15 @@ void ScInputHandler::SetMode(ScInputMode eNewMode, const OUString* pInitText, Sc
     if (eNewMode != eOldMode)
         UpdateFormulaMode();
 
+    // Apply reference colors as soon as the formula bar becomes the active editor
+    // (e.g. when LikeSheets focuses the input bar after the cell scrolls off-screen),
+    // not only after the first keystroke in DataChanged().
+    if (eMode == SC_INPUT_TOP)
+    {
+        UpdateRangeFinder();
+        ApplyRangeFinderColorsToFormulaBar();
+    }
+
     bInOwnChange = false;
 }
 
