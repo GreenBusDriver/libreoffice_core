@@ -164,6 +164,9 @@ private:
     EditView*       GetFuncEditView();
     void            RemoveAdjust();
     void            RemoveRangeFinder();
+    void            UpdateRangeFinder();
+    void            SyncInputLineFromEditEngine( bool bKitUpdate );
+    void            ApplyRangeFinderColorsToFormulaBar();
     void            DeleteRangeFinder();
     void            UpdateParenthesis();
     void            UpdateAutoCorrFlag();

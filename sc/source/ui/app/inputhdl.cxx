@@ -728,6 +728,50 @@ static void lcl_RemoveTabs(OUString& rStr)
     rStr = rStr.replace('\t', ' ');
 }
 
+static void lcl_RemoveRangeFinderCharAttribs( EditEngine* pEditEngine )
+{
+    pEditEngine->SetUpdateLayout(false);
+    sal_Int32 nCount = pEditEngine->GetParagraphCount();
+    for (sal_Int32 i=0; i<nCount; i++)
+        pEditEngine->RemoveCharAttribs( i, EE_CHAR_COLOR );
+    pEditEngine->SetUpdateLayout(true);
+}
+
+static bool lcl_UnbraceMatrixFormula( OUString& rStr )
+{
+    if (rStr.startsWith("{=") && rStr.endsWith("}"))
+    {
+        rStr = rStr.copy(1, rStr.getLength() - 2);
+        return true;
+    }
+    return false;
+}
+
+static void lcl_RemoveRangeFinderColorsFromEditEngine( EditEngine& rEngine )
+{
+    rEngine.SetUpdateLayout(false);
+    sal_Int32 nParCount = rEngine.GetParagraphCount();
+    for (sal_Int32 i = 0; i < nParCount; ++i)
+        rEngine.RemoveCharAttribs(i, EE_CHAR_COLOR);
+    rEngine.SetUpdateLayout(true);
+}
+
+static void lcl_ApplyRangeFinderColorsToEditEngine( EditEngine& rEngine, ScRangeFindList& rList )
+{
+    lcl_RemoveRangeFinderColorsFromEditEngine(rEngine);
+    rEngine.SetUpdateLayout(false);
+    for (size_t i = 0; i < rList.Count(); ++i)
+    {
+        const ScRangeFindData& rData = rList.GetObject(i);
+        SfxItemSet aSet(rEngine.GetEmptyItemSet());
+        aSet.Put(SvxColorItem(rData.nColor, EE_CHAR_COLOR));
+        rEngine.QuickSetAttribs(aSet, rData.maSel);
+    }
+    rEngine.SetUpdateLayout(true);
+}
+
+static void lcl_SetTopSelection( EditView* pEditView, ESelection& rSel );
+
 static void lcl_RemoveLineEnd(OUString& rStr)
 {
     rStr = convertLineEnd(rStr, LINEEND_LF);
@@ -2567,16 +2611,113 @@ void ScInputHandler::RemoveAdjust()
 void ScInputHandler::RemoveRangeFinder()
 {
     // Delete pRangeFindList and colors
-    mpEditEngine->SetUpdateLayout(false);
-    sal_Int32 nCount = mpEditEngine->GetParagraphCount(); // Could just have been inserted
-    for (sal_Int32 i=0; i<nCount; i++)
-        mpEditEngine->RemoveCharAttribs( i, EE_CHAR_COLOR );
-    mpEditEngine->SetUpdateLayout(true);
+    lcl_RemoveRangeFinderCharAttribs( mpEditEngine.get() );
 
     EditView* pActiveView = pTopView ? pTopView : pTableView;
-    pActiveView->ShowCursor( false );
+    if (pActiveView)
+        pActiveView->ShowCursor( false );
 
     DeleteRangeFinder(); // Deletes the list and the labels on the table
+}
+
+void ScInputHandler::UpdateRangeFinder()
+{
+    if (bInRangeUpdate || bCreatingFuncView || eMode==SC_INPUT_NONE)
+        return;
+
+    if (!pActiveViewSh || !ScModule::get()->GetInputOptions().GetRangeFinder())
+    {
+        if (pRangeFindList)
+            RemoveRangeFinder();
+        return;
+    }
+
+    OUString aStr = GetEditText(mpEditEngine.get());
+    lcl_RemoveTabs(aStr);
+    lcl_UnbraceMatrixFormula(aStr);
+
+    if (StartsLikeFormula(aStr))
+    {
+        lcl_RemoveRangeFinderCharAttribs( mpEditEngine.get() );
+        InitRangeFinder(aStr);
+    }
+    else if (pRangeFindList)
+        RemoveRangeFinder();
+}
+
+void ScInputHandler::SyncInputLineFromEditEngine( bool bKitUpdate )
+{
+    // When the formula bar is the active editor, never replace its content from
+    // mpEditEngine (that would reset the caret and break keyboard/mouse input).
+    if (eMode == SC_INPUT_TOP)
+        return;
+
+    if (!pInputWin || !mpEditEngine || eMode == SC_INPUT_NONE)
+        return;
+    if (eMode != SC_INPUT_TABLE && eMode != SC_INPUT_TYPE)
+        return;
+
+    const bool bOldInOwnChange = bInOwnChange;
+    bInOwnChange = true;
+
+    OUString aCheck = GetEditText(mpEditEngine.get());
+    lcl_RemoveTabs(aCheck);
+    lcl_UnbraceMatrixFormula(aCheck);
+
+    const bool bUseColors = StartsLikeFormula(aCheck)
+        && pRangeFindList
+        && ScModule::get()->GetInputOptions().GetRangeFinder();
+
+    OUString aText = ScEditUtil::GetMultilineString(*mpEditEngine);
+    lcl_RemoveTabs(aText);
+    pInputWin->SetTextString( aText, bKitUpdate );
+
+    // Apply reference colors without replacing the whole EditEngine document
+    // (SetTextCurrentDefaults on an active editor corrupts portions and crashes).
+    if (bUseColors)
+    {
+        if (EditView* pBarView = pInputWin->GetEditView())
+        {
+            EditEngine& rBarEngine = pBarView->getEditEngine();
+            OUString aBarText = rBarEngine.GetText();
+            lcl_RemoveTabs(aBarText);
+            if (aBarText == aText)
+                lcl_ApplyRangeFinderColorsToEditEngine(rBarEngine, *pRangeFindList);
+            pInputWin->TextInvalidate();
+        }
+    }
+
+    bInOwnChange = bOldInOwnChange;
+}
+
+void ScInputHandler::ApplyRangeFinderColorsToFormulaBar()
+{
+    if (eMode != SC_INPUT_TOP || !pTopView || !mpEditEngine)
+        return;
+
+    EditEngine& rTopEngine = pTopView->getEditEngine();
+    OUString aTopText = rTopEngine.GetText();
+    lcl_RemoveTabs(aTopText);
+
+    OUString aCellText = GetEditText(mpEditEngine.get());
+    lcl_RemoveTabs(aCellText);
+
+    const bool bOldInOwnChange = bInOwnChange;
+    bInOwnChange = true;
+
+    if (StartsLikeFormula(aTopText) && pRangeFindList
+        && ScModule::get()->GetInputOptions().GetRangeFinder()
+        && aTopText == aCellText)
+    {
+        lcl_ApplyRangeFinderColorsToEditEngine(rTopEngine, *pRangeFindList);
+    }
+    else
+        lcl_RemoveRangeFinderColorsFromEditEngine(rTopEngine);
+
+    if (pInputWin)
+        pInputWin->TextInvalidate();
+
+    bInOwnChange = bOldInOwnChange;
 }
 
 bool ScInputHandler::StartTable(sal_Unicode cTyped, bool bFromCommand, bool bInputActivated,
@@ -2829,9 +2970,8 @@ IMPL_LINK_NOARG(ScInputHandler, ModifyHdl, LinkParamNone*, void)
     {
         // Update input line from ModifyHdl for changes that are not
         // wrapped by DataChanging/DataChanged calls (like Drag&Drop)
-        OUString aText(ScEditUtil::GetMultilineString(*mpEditEngine));
-        lcl_RemoveTabs(aText);
-        pInputWin->SetTextString(aText, true);
+        UpdateRangeFinder();
+        SyncInputLineFromEditEngine( true );
     }
 }
 
@@ -2880,28 +3020,9 @@ void ScInputHandler::DataChanged( bool bFromTopNotify, bool bSetModified )
         bModified = true;
     bSelIsRef = false;
 
-    if ( pRangeFindList && !bInRangeUpdate )
-        RemoveRangeFinder(); // Delete attributes and labels
-
     UpdateParenthesis(); // Highlight parentheses anew
 
     const bool bUpdateKit = comphelper::LibreOfficeKit::isActive() && pActiveViewSh && pInputWin;
-
-    if (eMode==SC_INPUT_TYPE || eMode==SC_INPUT_TABLE)
-    {
-        OUString aText;
-        if (pInputWin)
-            aText = ScEditUtil::GetMultilineString(*mpEditEngine);
-        else
-            aText = GetEditText(mpEditEngine.get());
-        lcl_RemoveTabs(aText);
-
-        if (pInputWin)
-        {
-            // If we will end up updating LoKit at the end, we can skip it here
-            pInputWin->SetTextString(aText, !bUpdateKit);
-        }
-    }
 
     // If the cursor is before the end of a paragraph, parts are being pushed to
     // the right (independently from the eMode) -> Adapt View!
@@ -2955,6 +3076,14 @@ void ScInputHandler::DataChanged( bool bFromTopNotify, bool bSetModified )
     }
 
     UpdateFormulaMode();
+    UpdateRangeFinder();
+    if (pInputWin && IsEditMode())
+    {
+        if (eMode == SC_INPUT_TOP)
+            ApplyRangeFinderColorsToFormulaBar();
+        else if (eMode == SC_INPUT_TABLE || eMode == SC_INPUT_TYPE)
+            SyncInputLineFromEditEngine( !bUpdateKit );
+    }
     bTextValid = false; // Changes only in the EditEngine
     bInOwnChange = false;
 }
@@ -4649,6 +4778,9 @@ void ScInputHandler::InputSelection( const EditView* pView )
 
     // When the selection is changed manually, stop overwriting parentheses
     ResetAutoPar();
+
+    if (pInputWin && (eMode == SC_INPUT_TABLE || eMode == SC_INPUT_TYPE))
+        SyncInputLineFromEditEngine( true );
 
     if (comphelper::LibreOfficeKit::isActive() && pActiveViewSh)
     {

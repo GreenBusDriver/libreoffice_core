@@ -28,6 +28,7 @@
 #include <editeng/adjustitem.hxx>
 #include <editeng/editview.hxx>
 #include <editeng/editstat.hxx>
+#include <editeng/editobj.hxx>
 #include <editeng/lspcitem.hxx>
 #include <editeng/fhgtitem.hxx>
 #include <editeng/wghtitem.hxx>
@@ -574,6 +575,11 @@ void ScInputWindow::SetTextString( const OUString& rString, bool bKitUpdate )
         mxTextWindow->SetTextString(rString.copy(0, 32767), bKitUpdate);
 }
 
+void ScInputWindow::SetEditTextObject( const EditTextObject& rTextObject, bool bKitUpdate )
+{
+    mxTextWindow->SetEditTextObject(rTextObject, bKitUpdate);
+}
+
 void ScInputWindow::SetOkCancelMode()
 {
     //! new method at ScModule to query if function autopilot is open
@@ -635,6 +641,11 @@ bool ScInputWindow::IsInputActive()
 EditView* ScInputWindow::GetEditView()
 {
     return mxTextWindow->GetEditView();
+}
+
+bool ScInputWindow::HasEditView() const
+{
+    return mxTextWindow->HasEditView();
 }
 
 vcl::Window* ScInputWindow::GetEditWindow()
@@ -950,6 +961,11 @@ const OUString& ScInputBarGroup::GetTextString() const
 void ScInputBarGroup::SetTextString(const OUString& rString, bool bKitUpdate)
 {
     mxTextWndGroup->SetTextString(rString, bKitUpdate);
+}
+
+void ScInputBarGroup::SetEditTextObject(const EditTextObject& rTextObject, bool bKitUpdate)
+{
+    mxTextWndGroup->SetEditTextObject(rTextObject, bKitUpdate);
 }
 
 void ScInputBarGroup::Resize()
@@ -1289,6 +1305,11 @@ void ScTextWndGroup::SetFormulaMode(bool bSet)
 void ScTextWndGroup::SetTextString(const OUString& rString, bool bKitUpdate)
 {
     mxTextWnd->SetTextString(rString, bKitUpdate);
+}
+
+void ScTextWndGroup::SetEditTextObject(const EditTextObject& rTextObject, bool bKitUpdate)
+{
+    mxTextWnd->SetEditTextObject(rTextObject, bKitUpdate);
 }
 
 void ScTextWndGroup::StartEditEngine(const ErrorHdl& errorHdl)
@@ -2022,6 +2043,37 @@ static sal_Int32 findFirstNonMatchingChar(const OUString& rStr1, const OUString&
     }
 
     return i;
+}
+
+void ScTextWnd::SetEditTextObject( const EditTextObject& rTextObject, bool bKitUpdate )
+{
+    mbInvalidate = true;
+
+    if ( !m_xEditEngine )
+        InitEditEngine();
+
+    if ( m_xEditEngine )
+    {
+        static_cast<ScEditEngineDefaulter*>(m_xEditEngine.get())->SetTextCurrentDefaults(rTextObject);
+        aString = m_xEditEngine->GetText();
+    }
+    else
+        aString = rTextObject.GetText(0);
+
+    if ( !maAccTextDatas.empty() )
+        maAccTextDatas.back()->TextChanged();
+
+    Invalidate();
+
+    if ( ScTabViewShell* pActiveViewShell = bKitUpdate && comphelper::LibreOfficeKit::isActive() ?
+            dynamic_cast<ScTabViewShell*>(SfxViewShell::Current()) : nullptr )
+    {
+        ESelection aSel = m_xEditView ? m_xEditView->GetSelection() : ESelection();
+        pActiveViewShell->LOKSendFormulabarUpdate(m_xEditView.get(), aString, aSel);
+    }
+
+    SetScrollBarRange();
+    DoScroll();
 }
 
 void ScTextWnd::SetTextString( const OUString& rNewString, bool bKitUpdate )

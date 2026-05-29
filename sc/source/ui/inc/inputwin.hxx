@@ -37,6 +37,7 @@
 #include "inputhdl.hxx"
 
 class EditView;
+class EditTextObject;
 class ScAccessibleEditLineTextData;
 class ScAccessibleEditObject;
 class ScTextWndGroup;
@@ -49,6 +50,7 @@ public:
     virtual void            InsertAccessibleTextData( ScAccessibleEditLineTextData& rTextData ) = 0;
     virtual void            RemoveAccessibleTextData( ScAccessibleEditLineTextData& rTextData ) = 0;
     virtual void            SetTextString( const OUString& rString, bool bKitUpdate ) = 0;
+    virtual void            SetEditTextObject( const EditTextObject& rTextObject, bool bKitUpdate ) = 0;
     virtual const OUString& GetTextString() const = 0;
     virtual void            StartEditEngine(const ErrorHdl& errorHdl) = 0;
     virtual void            StopEditEngine( bool bAll ) = 0;
@@ -71,6 +73,7 @@ public:
     virtual ~ScTextWnd() override;
 
     virtual void            SetTextString( const OUString& rString, bool bKitUpdate ) override;
+    virtual void            SetEditTextObject( const EditTextObject& rTextObject, bool bKitUpdate ) override;
     virtual const OUString& GetTextString() const override;
 
     bool                    IsInputActive() override;
@@ -225,6 +228,7 @@ public:
     void                    SetNumLines(tools::Long nLines);
     virtual void            SetFormulaMode(bool bSet) override;
     virtual void            SetTextString(const OUString& rString, bool bKitUpdate) override;
+    virtual void            SetEditTextObject(const EditTextObject& rTextObject, bool bKitUpdate) override;
     virtual void            StartEditEngine(const ErrorHdl& errorHdl) override;
     virtual void            StopEditEngine(bool bAll) override;
     virtual void            TextGrabFocus() override;
@@ -250,6 +254,7 @@ public:
     virtual void            InsertAccessibleTextData(ScAccessibleEditLineTextData& rTextData) override;
     virtual void            RemoveAccessibleTextData(ScAccessibleEditLineTextData& rTextData) override;
     void                    SetTextString(const OUString& rString, bool bKitUpdate) override;
+    void                    SetEditTextObject(const EditTextObject& rTextObject, bool bKitUpdate) override;
     void                    StartEditEngine(const ErrorHdl& errorHdl) override;
     virtual EditView*       GetEditView() const override;
     virtual bool            HasEditView() const override;
@@ -301,6 +306,7 @@ public:
     void            SetFuncString( const OUString& rString, bool bDoEdit = true );
     void            SetPosString( const OUString& rStr );
     void            SetTextString(const OUString& rString, bool bKitUpdate);
+    void            SetEditTextObject(const EditTextObject& rTextObject, bool bKitUpdate);
 
     void            SetOkCancelMode();
     void            SetSumAssignMode();
@@ -313,6 +319,7 @@ public:
 
     bool            IsInputActive();
     EditView*       GetEditView();
+    bool            HasEditView() const;
     vcl::Window*    GetEditWindow();
     Point           GetCursorScreenPixelPos(bool bBelowLine = false);
 
