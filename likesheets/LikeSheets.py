@@ -12,6 +12,7 @@ from __future__ import print_function
 
 import os
 import sys
+import threading
 import time
 import traceback
 from datetime import datetime
@@ -258,6 +259,8 @@ _FLOATER_MIN_WIDTH = 72
 _FLOATER_HEIGHT_PX = 24
 _KEY_RETURN = 1280
 _KEY_ESCAPE = 1281
+_KEY_F2 = 1282
+_VIEWPORT_WATCH_SEC = 0.2
 
 
 def _hundredth_mm_to_px(hmm):
@@ -405,6 +408,385 @@ def _is_escape_key(code):
     return code in (_KEY_ESCAPE, 27)
 
 
+def _is_edit_start_key(code):
+    """Keys that begin or continue an in-cell edit session."""
+    return _is_return_key(code) or code in (_KEY_F2, 113)  # Return, F2
+
+
+def _uno_prop(name, value):
+    """PropertyValue tuple form pyuno accepts for Sfx TransformParameters."""
+    from com.sun.star.beans import PropertyValue
+    return PropertyValue(name, 0, value, 0)
+
+
+def _dispatch_props(extra=()):
+    """Dispatch arguments plus synchronous execution on the Calc main thread."""
+    props = [_uno_prop("SynchronMode", True)]
+    props.extend(extra)
+    return tuple(props)
+
+
+def _parse_uno_url(ctx, command):
+    """Parse a .uno: URL the way Sfx dispatch expects (parseStrict)."""
+    url = uno.createUnoStruct("com.sun.star.util.URL")
+    url.Complete = command
+    if ctx is None:
+        return url
+    try:
+        smgr = ctx.ServiceManager
+        transformer = smgr.createInstanceWithContext(
+            "com.sun.star.util.URLTransformer", ctx)
+        ok, parsed = transformer.parseStrict(url)
+        if ok:
+            return parsed
+    except Exception:
+        log.trace("panel", "URL parseStrict failed for %s" % command)
+    return url
+
+
+def _dispatch_uno_command(ctx, controller, command, properties=()):
+    """Run a Calc .uno command on the view controller (not the desktop floater frame)."""
+    if controller is None:
+        return False
+    props = _dispatch_props(properties)
+    url = _parse_uno_url(ctx, command)
+    dispatch = None
+
+    try:
+        if hasattr(controller, "queryDispatch"):
+            dispatch = controller.queryDispatch(url, "_self", 0)
+    except Exception:
+        log.trace("panel", "controller queryDispatch failed for %s" % command)
+
+    if dispatch is None:
+        try:
+            frame = controller.getFrame()
+            if frame is not None:
+                dispatch = frame.queryDispatch(url, "_self", 0)
+        except Exception:
+            log.trace("panel", "frame queryDispatch failed for %s" % command)
+
+    if dispatch is not None:
+        try:
+            dispatch.dispatch(url, props)
+            log.debug("panel", "dispatched %s" % command)
+            return True
+        except Exception:
+            log.exception("panel", "dispatch %s failed" % command)
+            return False
+
+    if ctx is not None:
+        try:
+            smgr = ctx.ServiceManager
+            helper = smgr.createInstanceWithContext(
+                "com.sun.star.frame.DispatchHelper", ctx)
+            helper.executeDispatch(controller, command, "_self", 0, props)
+            log.debug("panel", "dispatched %s via DispatchHelper" % command)
+            return True
+        except Exception:
+            log.exception("panel", "DispatchHelper failed for %s" % command)
+
+    log.warn("panel", "dispatch unavailable for %s" % command)
+    return False
+
+
+def _dispatch_enter_string(ctx, controller, text, commit=True):
+    """Commit in-cell edit like Calc Enter (value + move down + leave edit mode)."""
+    args = [_uno_prop("StringName", text)]
+    if not commit:
+        args.append(_uno_prop("DontCommit", True))
+    return _dispatch_uno_command(ctx, controller, ".uno:EnterString", tuple(args))
+
+
+def _copy_addr(addr):
+    if addr is None:
+        return None
+    a = uno.createUnoStruct("com.sun.star.table.CellAddress")
+    a.Sheet = addr.Sheet
+    a.Column = addr.Column
+    a.Row = addr.Row
+    return a
+
+
+def _col_to_a1(col):
+    n = int(col) + 1
+    letters = ""
+    while n > 0:
+        n, rem = divmod(n - 1, 26)
+        letters = chr(65 + rem) + letters
+    return letters
+
+
+def _format_cell_ref(document, addr, edit_addr):
+    ref = "%s%d" % (_col_to_a1(addr.Column), int(addr.Row) + 1)
+    if (
+        document is not None
+        and edit_addr is not None
+        and addr.Sheet != edit_addr.Sheet
+    ):
+        try:
+            name = document.Sheets.getByIndex(addr.Sheet).Name
+            if " " in name or "." in name:
+                ref = "'%s'.%s" % (name.replace("'", "''"), ref)
+            else:
+                ref = "%s.%s" % (name, ref)
+        except Exception:
+            pass
+    return ref
+
+
+def _formula_expects_reference(text):
+    """True when the user is mid-formula and likely picking a cell (e.g. after '+')."""
+    if not text or not text.startswith("="):
+        return False
+    stripped = text.rstrip()
+    if not stripped:
+        return False
+    return stripped[-1] in "+-*/(,"
+
+
+def _cell_is_formula(cell):
+    if cell is None:
+        return False
+    try:
+        from com.sun.star.table.CellContentType import FORMULA
+        return int(cell.getType()) == int(FORMULA)
+    except Exception:
+        try:
+            return bool(cell.getFormula())
+        except Exception:
+            return False
+
+
+def _formulas_match(cell, text):
+    if cell is None:
+        return True
+    if not _cell_is_formula(cell):
+        return False
+    want = _normalize_formula_text(text)
+    try:
+        formula = cell.getFormula()
+        if formula:
+            got = _normalize_formula_text(formula)
+            if got == want:
+                return True
+        actual = _normalize_formula_text(_cell_display_text(cell))
+        if actual == want:
+            return True
+    except Exception:
+        pass
+    return False
+
+
+def _invalidate_calc_view(controller):
+    if controller is None:
+        return
+    try:
+        frame = controller.getFrame()
+        if frame is None:
+            return
+        for win in (frame.getComponentWindow(), frame.getContainerWindow()):
+            if win is not None and hasattr(win, "invalidate"):
+                win.invalidate(0)
+    except Exception:
+        log.trace("panel", "invalidate calc view failed")
+
+
+def _sync_input_and_accept(ctx, controller, text):
+    """Align the Calc input handler with *text*, then commit like the formula bar."""
+    if _dispatch_enter_string(ctx, controller, text, commit=False):
+        return _dispatch_uno_command(ctx, controller, ".uno:AcceptFormula")
+    return False
+
+
+def _select_cell(controller, document, addr):
+    """Ensure the Calc view cursor is on the cell being edited in the floater."""
+    if controller is None or document is None or addr is None:
+        return
+    try:
+        sheet = document.Sheets.getByIndex(addr.Sheet)
+        cell = sheet.getCellByPosition(addr.Column, addr.Row)
+        controller.select(cell)
+    except Exception:
+        try:
+            sheet = document.Sheets.getByIndex(addr.Sheet)
+            rng = sheet.getCellRangeByPosition(
+                addr.Column, addr.Row, addr.Column, addr.Row)
+            controller.select(rng)
+        except Exception:
+            log.exception("panel", "select active cell failed for %s"
+                          % _format_addr(addr))
+
+
+def _detach_calc_from_edit(ctx, controller):
+    """Leave Calc in-cell edit mode without writing the floater text to the cell."""
+    if controller is None:
+        return
+    _dispatch_uno_command(ctx, controller, ".uno:Cancel")
+
+
+def _uno_formula_body(text):
+    """Formula string for XSpreadsheetCell.setFormula (no leading '=')."""
+    t = (text or "").strip()
+    if t.startswith("="):
+        return t[1:]
+    return t
+
+
+def _normalize_formula_text(text):
+    """Ensure in-cell / floater formulas use a leading '='."""
+    if not text:
+        return text
+    t = text.strip()
+    if not t:
+        return t
+    if t.startswith("="):
+        return t
+    return "=" + t
+
+
+def _select_cell_below(controller, document, addr):
+    """Move the cursor one row down (Calc Enter) without entering edit mode."""
+    if controller is None or document is None or addr is None:
+        return
+    below = _copy_addr(addr)
+    below.Row += 1
+    _select_cell(controller, document, below)
+
+
+def _leave_cell_after_commit(ctx, controller, document, addr):
+    """Leave the committed cell and clear in-cell edit chrome."""
+    _select_cell_below(controller, document, addr)
+    _invalidate_calc_view(controller)
+
+
+def _finalize_after_commit(ctx, controller, document, addr, text):
+    """Clear in-cell edit chrome so the grid shows the committed value."""
+    _leave_cell_after_commit(ctx, controller, document, addr)
+
+
+def _commit_formula_to_calc(ctx, controller, document, addr, text):
+    """Push floater text into the active cell and leave edit mode."""
+    if controller is None or addr is None or document is None:
+        return False
+    text = _normalize_formula_text(text)
+    body = _uno_formula_body(text)
+    _select_cell(controller, document, addr)
+    cell = None
+    try:
+        cell = document.Sheets.getByIndex(addr.Sheet).getCellByPosition(
+            addr.Column, addr.Row)
+    except Exception:
+        pass
+    if cell is None:
+        log.warn("panel", "could not resolve cell for %s" % _format_addr(addr))
+        return False
+
+    _detach_calc_from_edit(ctx, controller)
+    if _dispatch_enter_string(ctx, controller, text, commit=True):
+        try:
+            document.calculateAll()
+        except Exception:
+            pass
+        _invalidate_calc_view(controller)
+        if _formulas_match(cell, text):
+            log.info("panel", "committed %r to %s via EnterString"
+                     % (text[:80], _format_addr(addr)))
+            return True
+        log.warn("panel", "EnterString dispatched but cell is not a formula for %r"
+                 % text[:80])
+
+    try:
+        cell.setFormula(body)
+        try:
+            document.calculateAll()
+        except Exception:
+            pass
+        _leave_cell_after_commit(ctx, controller, document, addr)
+        if _formulas_match(cell, text):
+            log.info("panel", "committed %r to %s via setFormula"
+                     % (text[:80], _format_addr(addr)))
+            return True
+    except Exception:
+        log.exception("panel", "setFormula failed for %s" % _format_addr(addr))
+
+    log.warn("panel", "could not commit %r to %s"
+             % (text[:80], _format_addr(addr)))
+    return False
+
+
+def _focus_calc_view(controller):
+    """Return keyboard focus to the Calc grid after the desktop floater closes."""
+    if controller is None:
+        return
+    try:
+        frame = controller.getFrame()
+        if frame is None:
+            return
+        for win in (frame.getComponentWindow(), frame.getContainerWindow()):
+            if win is not None and hasattr(win, "setFocus"):
+                win.setFocus()
+                return
+    except Exception:
+        log.trace("panel", "focus Calc view failed")
+
+
+def _extract_status_string(state):
+    if state is None:
+        return None
+    if isinstance(state, str):
+        return state
+    try:
+        if hasattr(state, "getString"):
+            text = state.getString()
+            if text:
+                return text
+    except Exception:
+        pass
+    try:
+        value = getattr(state, "Value", None)
+        if isinstance(value, str):
+            return value
+    except Exception:
+        pass
+    return None
+
+
+def _query_uno_string_state(ctx, controller, command):
+    """One-shot GetState query (e.g. .uno:Formula for the active edit line)."""
+    if controller is None or ctx is None:
+        return None
+    try:
+        from com.sun.star.frame import XStatusListener
+    except Exception:
+        return None
+
+    class _OnceStatusListener(unohelper.Base, XStatusListener):
+        def __init__(self):
+            self.text = None
+
+        def statusChanged(self, event):
+            self.text = _extract_status_string(getattr(event, "State", None))
+
+        def disposing(self, event):
+            pass
+
+    url = _parse_uno_url(ctx, command)
+    try:
+        if not hasattr(controller, "queryDispatch"):
+            return None
+        dispatch = controller.queryDispatch(url, "_self", 0)
+        if dispatch is None:
+            return None
+        listener = _OnceStatusListener()
+        dispatch.addStatusListener(listener, url)
+        dispatch.removeStatusListener(listener, url)
+        return listener.text
+    except Exception:
+        log.trace("panel", "status query failed for %s" % command)
+        return None
+
+
 def _init_runtime():
     """Import com.sun.star and define listener classes (pythonloader component module only)."""
     global _runtime_ready
@@ -415,11 +797,13 @@ def _init_runtime():
     global _TextListener, _EditKeyListener, _FloaterKeyHandler, _PaintListener
     global _SelectionListener, _ModifyListener, FormulaPanelController
     global _CalcFrameListener, _DocumentEventListener, _ViewScrollHandler
+    global _AdjustListener
     if _runtime_ready:
         return
 
     from com.sun.star.awt import XTextListener, XWindowListener, XPaintListener
     from com.sun.star.awt import XKeyHandler, XKeyListener, XMouseClickHandler
+    from com.sun.star.awt import XAdjustmentListener
     from com.sun.star.frame import XController, XFrame, XFrameActionListener
     FrameAction = _FrameActionValues
     from com.sun.star.sheet import XViewPane
@@ -462,12 +846,22 @@ def _init_runtime():
             self._modify_listener = None
             self._paint_listener = None
             self._paint_windows = []
+            self._adjust_listener = None
+            self._adjust_windows = []
             self._input_handler = None
+            self._viewport_watch_gen = 0
+            self._viewport_watch_timer = None
             self._last_visible_key = None
             self._visibility_log = ""
             self._panel_state = log.StateTracker("panel", "hidden")
             self._paint_busy = False
             self._retired = False
+            self._floater_user_editing = False
+            self._edit_addr = None
+            self._last_ref_pick_addr = None
+            self._ref_pick_armed = False
+            self._edit_cell_snapshot = None
+            self._raise_gen = 0
             self._minimal = minimal
             if not minimal:
                 self._attach()
@@ -513,8 +907,126 @@ def _init_runtime():
                 log.warn("panel", "document ModifyListener not available")
                 self._modify_listener = None
             self._hook_paint_listener()
+            self._hook_scroll_listeners()
             self._hook_input_handler()
             self._refresh_view()
+
+        def _edit_target_addr(self):
+            return self._edit_addr if self._edit_addr is not None else self.active_addr
+
+        def _floater_text(self):
+            if self.edit_control is not None:
+                try:
+                    return self.edit_control.getText()
+                except Exception:
+                    pass
+            return self.panel_text
+
+        def _ref_pick_mode(self):
+            return self._floater_is_open() and _formula_expects_reference(self._floater_text())
+
+        def _snapshot_edit_cell(self):
+            """Remember the committed cell formula while the floater owns the edit."""
+            addr = self._edit_addr
+            if addr is None:
+                self._edit_cell_snapshot = None
+                return
+            try:
+                cell = self._cell(addr)
+                if cell is None:
+                    self._edit_cell_snapshot = None
+                    return
+                formula = cell.getFormula()
+                if formula:
+                    self._edit_cell_snapshot = _normalize_formula_text(formula)
+                else:
+                    self._edit_cell_snapshot = cell.getString() or None
+            except Exception:
+                log.exception("panel", "snapshot edit cell failed")
+                self._edit_cell_snapshot = None
+
+        def _restore_edit_cell_snapshot(self):
+            """Calc may write plain text into the anchor cell on ref-pick clicks."""
+            if not self._floater_is_open() or self._edit_addr is None:
+                return
+            snap = self._edit_cell_snapshot
+            if not snap:
+                return
+            try:
+                cell = self._cell(self._edit_addr)
+                if cell is None:
+                    return
+                body = _uno_formula_body(snap)
+                if cell.getFormula() == body and _cell_is_formula(cell):
+                    return
+                cell.setFormula(body)
+                if not _cell_is_formula(cell):
+                    log.warn("panel", "restore left %s as plain text after setFormula"
+                             % _format_addr(self._edit_addr))
+                    return
+                log.debug("panel", "restored %s to committed formula %r"
+                          % (_format_addr(self._edit_addr), snap[:40]))
+                _invalidate_calc_view(self._effective_controller())
+            except Exception:
+                log.exception("panel", "restore edit cell snapshot failed")
+
+        def _raise_floater(self):
+            dlg = self.dialog
+            edit = self.edit_control
+            if dlg is None:
+                return
+            try:
+                dlg.toFront()
+            except Exception:
+                log.trace("panel", "dialog.toFront failed")
+            if edit is not None:
+                try:
+                    edit.setFocus()
+                except Exception:
+                    log.trace("panel", "edit setFocus failed")
+
+        def _schedule_raise_floater(self):
+            gen = self._raise_gen + 1
+            self._raise_gen = gen
+
+            def _tick():
+                if self._raise_gen != gen or not self._floater_is_open():
+                    return
+                self._raise_floater()
+
+            timer = threading.Timer(0.05, _tick)
+            timer.daemon = True
+            timer.start()
+
+        def _try_formula_reference_pick(self, picked_addr):
+            """Append a clicked cell reference while editing a formula in the floater."""
+            edit = self._edit_target_addr()
+            if edit is None or picked_addr is None or _addr_same(edit, picked_addr):
+                return False
+            if _addr_same(picked_addr, self._last_ref_pick_addr):
+                return True
+            text = _normalize_formula_text(self._floater_text())
+            if not _formula_expects_reference(text):
+                log.debug("panel", "ref pick skipped — formula %r does not expect reference"
+                          % text[:80])
+                return False
+            ref = _format_cell_ref(self.document, picked_addr, edit)
+            new_text = text + ref
+            self.panel_text = new_text
+            self._floater_user_editing = True
+            self._last_ref_pick_addr = _copy_addr(picked_addr)
+            if self.edit_control is not None:
+                try:
+                    self._syncing = True
+                    self.edit_control.setText(new_text)
+                    self._syncing = False
+                    self.edit_control.setFocus()
+                except Exception:
+                    self._syncing = False
+            log.info("panel", "appended %s to formula (now %r)" % (ref, new_text[:80]))
+            self._restore_edit_cell_snapshot()
+            self._schedule_raise_floater()
+            return True
 
         def _floater_is_open(self):
             return self._floater_visible and self.dialog is not None
@@ -541,12 +1053,22 @@ def _init_runtime():
                         log.exception("panel", "remove paint listener failed")
             self._paint_listener = None
             self._paint_windows = []
+            if self._adjust_listener is not None:
+                for win in self._adjust_windows:
+                    try:
+                        win.removeAdjustmentListener(self._adjust_listener)
+                    except Exception:
+                        log.exception("panel", "remove adjustment listener failed")
+            self._adjust_listener = None
+            self._adjust_windows = []
+            self._stop_viewport_watch()
             self._remove_input_handler()
             self._hide_panel()
 
         def retire(self):
             """Stop using this panel without removing listeners (safe in UNO callbacks)."""
             self._retired = True
+            self._stop_viewport_watch()
             self._hide_panel()
             self.controller = None
             self.document = None
@@ -592,6 +1114,86 @@ def _init_runtime():
                 except Exception:
                     log.exception("panel", "addPaintListener failed")
             log.info("panel", "paint listener on %d vcl window(s)" % len(windows))
+
+        def _hook_scroll_listeners(self):
+            """Scrollbar drags do not reach the Calc controller — hook VCL scroll bars."""
+            ctrl = self._effective_controller()
+            if ctrl is None:
+                return
+            frame = ctrl.getFrame()
+            if frame is None:
+                return
+            if self._adjust_listener is None:
+                self._adjust_listener = _AdjustListener(self)
+            hooked = []
+            hooked_ids = {id(w) for w in self._adjust_windows}
+            seen_win = set()
+            for root in (frame.getComponentWindow(), frame.getContainerWindow()):
+                for win in _enum_vcl_windows(root, seen_win):
+                    if id(win) in hooked_ids:
+                        continue
+                    try:
+                        win.addAdjustmentListener(self._adjust_listener)
+                        hooked.append(win)
+                    except Exception:
+                        pass
+            if hooked:
+                self._adjust_windows.extend(hooked)
+                log.info("panel", "scroll adjustment listener on %d vcl window(s)"
+                         % len(hooked))
+
+        def _stop_viewport_watch(self):
+            self._viewport_watch_gen += 1
+            self._viewport_watch_timer = None
+
+        def _sync_viewport_watch(self):
+            """While editing a formula cell, nudge repaints so scroll is noticed."""
+            want = (
+                not self._retired
+                and self._cell_edit_active
+                and self._should_track_cell()
+                and not self._user_dismissed
+            )
+            if not want:
+                self._stop_viewport_watch()
+                return
+            if self._viewport_watch_timer is not None:
+                return
+            gen = self._viewport_watch_gen
+            self._schedule_viewport_watch(gen)
+
+        def _schedule_viewport_watch(self, gen):
+            def _tick():
+                if gen != self._viewport_watch_gen or self._retired:
+                    return
+                self._viewport_watch_timer = None
+                try:
+                    ctrl = self._effective_controller()
+                    if ctrl is not None:
+                        frame = ctrl.getFrame()
+                        if frame is not None:
+                            for root in (
+                                frame.getComponentWindow(),
+                                frame.getContainerWindow(),
+                            ):
+                                if root is not None and hasattr(root, "invalidate"):
+                                    root.invalidate(0)
+                                    break
+                except Exception:
+                    log.trace("panel", "viewport watch invalidate failed")
+                if (
+                    gen == self._viewport_watch_gen
+                    and not self._retired
+                    and self._cell_edit_active
+                    and self._should_track_cell()
+                    and not self._user_dismissed
+                ):
+                    self._schedule_viewport_watch(gen)
+
+            timer = threading.Timer(_VIEWPORT_WATCH_SEC, _tick)
+            timer.daemon = True
+            self._viewport_watch_timer = timer
+            timer.start()
 
         def _hook_input_handler(self):
             """Wheel/scrollbar/keyboard scroll bypass frame paint — hook controller input."""
@@ -646,9 +1248,11 @@ def _init_runtime():
                 self._last_visible_key = key
                 if changed:
                     log.debug("panel", "visible range changed (paint)")
-                # Re-read selection on every paint (scroll may not fire selection events).
-                self._update_active_cell()
-                self._update_panel_visibility()
+                if self._floater_is_open():
+                    self._update_panel_visibility()
+                else:
+                    self._update_active_cell()
+                    self._update_panel_visibility()
             finally:
                 self._paint_busy = False
 
@@ -676,6 +1280,17 @@ def _init_runtime():
                 key = _document_key(doc)
                 if self is not _doc_controllers.get(key):
                     return
+                if self._floater_is_open():
+                    ctrl = self._effective_controller()
+                    picked = None
+                    if ctrl is not None:
+                        try:
+                            picked = _cell_address(ctrl.getSelection())
+                        except Exception:
+                            pass
+                    if self._try_formula_reference_pick(picked):
+                        return
+                    return
                 self._refresh_view()
             except Exception:
                 log.exception("panel", "selection failed")
@@ -684,6 +1299,13 @@ def _init_runtime():
             if self._retired:
                 return
             log.trace("panel", "document modified")
+            if self._floater_is_open():
+                self._restore_edit_cell_snapshot()
+                return
+            if self._should_track_cell() and not self._user_dismissed:
+                self._cell_edit_active = True
+            if not self._floater_user_editing:
+                self._sync_panel_text_from_edit()
             self._refresh_view()
 
         def on_view_changed(self):
@@ -698,6 +1320,16 @@ def _init_runtime():
                 return
             ctrl = self._effective_controller()
             if ctrl is None:
+                return
+            try:
+                key = self._visible_range_key()
+                if key != self._last_visible_key:
+                    log.debug("panel", "visible range changed (refresh)")
+                self._last_visible_key = key
+            except Exception:
+                pass
+            if self._floater_is_open():
+                self._update_panel_visibility(ctrl)
                 return
             self._update_active_cell(ctrl)
             self._update_panel_visibility(ctrl)
@@ -723,71 +1355,101 @@ def _init_runtime():
                 if self._floater_is_open():
                     self._hide_panel()
             self.active_addr = addr
-            try:
-                cell = self._cell(addr)
-                if cell is None:
+            if not self._floater_is_open() and not self._floater_user_editing:
+                try:
+                    cell = self._cell(addr)
+                    if cell is None:
+                        self.panel_text = ""
+                    else:
+                        self.panel_text = _cell_display_text(cell)
+                except Exception:
+                    log.exception("panel", "read cell text failed for %s" % _format_addr(addr))
                     self.panel_text = ""
-                else:
-                    self.panel_text = _cell_display_text(cell)
-            except Exception:
-                log.exception("panel", "read cell text failed for %s" % _format_addr(addr))
-                self.panel_text = ""
             log.trace("panel", "active %s text=%r" % (_format_addr(addr), self.panel_text[:80]))
+            if (
+                _config_applied
+                and self._should_track_cell()
+                and not self._user_dismissed
+            ):
+                self._cell_edit_active = True
 
         def _should_track_cell(self):
-            if self.active_addr is None:
+            addr = self._edit_target_addr()
+            if addr is None:
                 return False
-            text = self.panel_text
+            text = self._floater_text() if self._floater_is_open() else self.panel_text
+            text = _normalize_formula_text(text)
             if text and text.startswith("="):
                 return True
-            return self._cell_has_content(self.active_addr)
+            return self._cell_has_content(addr)
 
         def _update_panel_visibility(self, controller=None):
             ctrl = controller or self._effective_controller()
-            if not self._should_track_cell():
-                self._hide_panel()
-                self._panel_state.set("hidden", "not a formula cell")
-                log.debug("panel", "hidden: no formula/content at %s"
-                          % _format_addr(self.active_addr))
-                return
-            if self._user_dismissed:
-                return
-            if not self._cell_edit_active:
-                self._hide_panel()
-                self._panel_state.set("hidden", "not editing — press Enter or double-click cell")
-                return
-            if _panel_skip_offscreen():
-                if not self._floater_is_open():
-                    log.info("panel", "debug: showing floater while editing %s"
-                             % _format_addr(self.active_addr))
-                    self._show_panel(ctrl)
+            try:
+                if self._floater_is_open():
+                    return
+                if not self._should_track_cell():
+                    self._hide_panel()
+                    self._panel_state.set("hidden", "not a formula cell")
+                    log.debug("panel", "hidden: no formula/content at %s"
+                              % _format_addr(self.active_addr))
+                    return
+                if self._user_dismissed:
+                    return
+                if not self._cell_edit_active:
+                    self._hide_panel()
+                    self._panel_state.set("hidden", "not editing — press Enter or double-click cell")
+                    return
+                target = self._edit_target_addr()
+                in_view = _cell_in_visible_range(ctrl, target)
+                vis = ctrl.getVisibleRange()
+                if in_view:
+                    if self._floater_is_open():
+                        return
+                    self._hide_panel()
+                    self._panel_state.set(
+                        "hidden",
+                        "cell still visible — scroll formula cell off-screen for floating editor")
+                    msg = "in-view|%s|%s" % (_format_addr(target), _format_vis(vis))
+                    if msg != self._visibility_log:
+                        self._visibility_log = msg
+                        log.info("panel", "%s still in viewport %s"
+                                 % (_format_addr(target), _format_vis(vis)))
+                        log.info("panel",
+                                 "Calc keeps the active cell visible when you scroll with "
+                                 "the wheel — drag the scrollbar, or put the formula in a "
+                                 "distant row (e.g. A1000) then scroll with the scrollbar")
                 else:
-                    self._refresh_panel_text()
+                    msg = "off-screen|%s|%s" % (_format_addr(target), _format_vis(vis))
+                    if msg != self._visibility_log:
+                        self._visibility_log = msg
+                        log.info("panel", "%s off-screen (viewport %s) — showing formula panel"
+                                 % (_format_addr(target), _format_vis(vis)))
+                    if not self._floater_is_open():
+                        self._show_panel(ctrl)
+            finally:
+                self._sync_viewport_watch()
+
+        def _sync_panel_text_from_edit(self):
+            """Keep panel_text fresh from the in-cell / formula-bar edit while floater is closed."""
+            if self.active_addr is None:
                 return
-            in_view = _cell_in_visible_range(ctrl, self.active_addr)
-            vis = ctrl.getVisibleRange()
-            if in_view:
-                self._hide_panel()
-                self._panel_state.set(
-                    "hidden",
-                    "cell still visible — scroll formula cell off-screen for floating editor")
-                msg = "in-view|%s|%s" % (_format_addr(self.active_addr), _format_vis(vis))
-                if msg != self._visibility_log:
-                    self._visibility_log = msg
-                    log.info("panel", "%s still in viewport %s"
-                             % (_format_addr(self.active_addr), _format_vis(vis)))
-                    log.info("panel",
-                             "Calc keeps the active cell visible when you scroll with "
-                             "the wheel — drag the scrollbar, or put the formula in a "
-                             "distant row (e.g. A1000) then Ctrl+Home")
-            else:
-                msg = "off-screen|%s|%s" % (_format_addr(self.active_addr), _format_vis(vis))
-                if msg != self._visibility_log:
-                    self._visibility_log = msg
-                    log.info("panel", "%s off-screen (viewport %s) — showing formula panel"
-                             % (_format_addr(self.active_addr), _format_vis(vis)))
-                self._show_panel(ctrl)
-                self._refresh_panel_text()
+            ctrl = self._effective_controller()
+            live = _query_uno_string_state(self.ctx, ctrl, ".uno:Formula")
+            if live is not None:
+                self.panel_text = _normalize_formula_text(live)
+                return
+            try:
+                self.panel_text = _cell_display_text(self._cell(self.active_addr))
+            except Exception:
+                log.trace("panel", "sync panel text from cell failed")
+
+        def _seed_floater_text(self, controller):
+            """Load floater text once when it opens (cell + live edit line)."""
+            self._floater_user_editing = False
+            self._sync_panel_text_from_edit()
+            self.panel_text = _normalize_formula_text(self.panel_text)
+            log.debug("panel", "floater seeded with %r" % self.panel_text[:80])
 
         def _cell_has_content(self, addr):
             if self.document is None:
@@ -813,7 +1475,7 @@ def _init_runtime():
             return sheet.getCellByPosition(addr.Column, addr.Row)
 
         def _refresh_panel_text(self):
-            if self.active_addr is None:
+            if self.active_addr is None or self._floater_user_editing:
                 return
             try:
                 text = _cell_display_text(self._cell(self.active_addr))
@@ -842,18 +1504,18 @@ def _init_runtime():
         def _commit_panel_and_close(self):
             if not self._floater_is_open() or self._committing:
                 return
+            text = _normalize_formula_text(self._floater_text())
+            if _formula_expects_reference(text):
+                log.info("panel", "commit deferred — pick a cell or finish the formula")
+                return
             self._committing = True
+            self._floater_visible = False
             try:
-                text = self.panel_text
-                if self.edit_control is not None:
-                    try:
-                        text = self.edit_control.getText()
-                    except Exception:
-                        pass
-                self._user_dismissed = True
-                self._cell_edit_active = False
-                self._commit_to_cell(text)
+                addr = self._edit_target_addr()
+                ctrl = self._effective_controller()
                 self._hide_panel()
+                _commit_formula_to_calc(self.ctx, ctrl, self.document, addr, text)
+                self._cell_edit_active = False
                 log.info("panel", "formula floater committed and closed")
             finally:
                 self._committing = False
@@ -888,9 +1550,16 @@ def _init_runtime():
             ctrl = controller or self._effective_controller()
             if ctrl is None or self.active_addr is None or self.document is None:
                 return
-            px, py, pw, ph = _panel_anchor_rect(ctrl, self.document, self.active_addr)
+            self._seed_floater_text(ctrl)
+            self._edit_addr = _copy_addr(self.active_addr)
+            self._last_ref_pick_addr = None
+            self._snapshot_edit_cell()
+            _select_cell(ctrl, self.document, self._edit_addr)
+            _detach_calc_from_edit(self.ctx, ctrl)
+            px, py, pw, ph = _panel_anchor_rect(
+                ctrl, self.document, self._edit_addr)
             log.info("panel", "creating formula floater for %s at %d,%d %dx%d"
-                     % (_format_addr(self.active_addr), px, py, pw, ph))
+                     % (_format_addr(self._edit_addr), px, py, pw, ph))
             try:
                 smgr = self.ctx.ServiceManager
                 dlg_model = smgr.createInstanceWithContext(
@@ -904,6 +1573,10 @@ def _init_runtime():
                 dlg_model.Moveable = False
                 dlg_model.Sizeable = False
                 dlg_model.DesktopAsParent = True
+                try:
+                    dlg_model.DefaultButton = 0
+                except Exception:
+                    pass
 
                 pad = 1
                 edit_model = dlg_model.createInstance(
@@ -943,7 +1616,7 @@ def _init_runtime():
                     log.exception("panel", "dialog.toFront failed")
                 self.dialog = dialog
                 self._floater_visible = True
-                self._panel_state.set("shown", _format_addr(self.active_addr))
+                self._panel_state.set("shown", _format_addr(self._edit_addr))
                 log.info("panel", "formula floater visible")
             except Exception:
                 log.exception("panel", "show panel failed")
@@ -964,6 +1637,11 @@ def _init_runtime():
             self._floater_visible = False
             self.dialog = None
             self.edit_control = None
+            self._floater_user_editing = False
+            self._edit_addr = None
+            self._last_ref_pick_addr = None
+            self._ref_pick_armed = False
+            self._edit_cell_snapshot = None
             text_l = self._text_listener
             key_l = self._edit_key_listener
             self._text_listener = None
@@ -995,7 +1673,9 @@ def _init_runtime():
         def textChanged(self, event):
             if self.panel._syncing:
                 return
-            self.panel._commit_to_cell(event.Source.getText())
+            self.panel._floater_user_editing = True
+            self.panel._last_ref_pick_addr = None
+            self.panel.panel_text = _normalize_formula_text(event.Source.getText())
 
         def disposing(self, event):
             pass
@@ -1006,6 +1686,8 @@ def _init_runtime():
             self.panel = panel
 
         def keyPressed(self, event):
+            if not self.panel._floater_is_open() or self.panel._committing:
+                return
             code = _key_code_from_event(event)
             if _is_return_key(code):
                 self.panel._commit_panel_and_close()
@@ -1028,7 +1710,7 @@ def _init_runtime():
             self.panel = panel
 
         def keyPressed(self, event):
-            if not self.panel._floater_is_open():
+            if not self.panel._floater_is_open() or self.panel._committing:
                 return False
             code = _key_code_from_event(event)
             if _is_return_key(code):
@@ -1061,10 +1743,11 @@ def _init_runtime():
             if self.panel._floater_is_open() or self.panel._committing:
                 return False
             code = _key_code_from_event(event)
-            if _is_return_key(code) and not self.panel._user_dismissed:
+            if _is_edit_start_key(code):
+                self.panel._user_dismissed = False
                 if self.panel._should_track_cell():
                     self.panel._cell_edit_active = True
-                    log.debug("panel", "edit session started (Return)")
+                    log.debug("panel", "edit session started (key %d)" % code)
             elif _is_escape_key(code):
                 self.panel._cell_edit_active = False
                 self.panel._hide_panel()
@@ -1072,18 +1755,51 @@ def _init_runtime():
             return False
 
         def mousePressed(self, event):
+            if self.panel._floater_is_open():
+                if self.panel._ref_pick_mode():
+                    self.panel._ref_pick_armed = True
+                return False
+            self.panel._on_view_input("mouse")
             return False
 
         def mouseReleased(self, event):
+            if self.panel._floater_is_open():
+                if self.panel._ref_pick_armed:
+                    self.panel._ref_pick_armed = False
+                ctrl = self.panel._effective_controller()
+                picked = None
+                if ctrl is not None:
+                    try:
+                        picked = _cell_address(ctrl.getSelection())
+                    except Exception:
+                        pass
+                self.panel._try_formula_reference_pick(picked)
+                self.panel._restore_edit_cell_snapshot()
+                self.panel._schedule_raise_floater()
+                return False
             self.panel._on_view_input("mouse")
             try:
                 if (int(event.ClickCount) >= 2 and not self.panel._user_dismissed
                         and self.panel._should_track_cell()):
+                    self.panel._user_dismissed = False
                     self.panel._cell_edit_active = True
                     log.debug("panel", "edit session started (double-click)")
             except Exception:
                 pass
             return False
+
+        def disposing(self, event):
+            pass
+
+
+    class _AdjustListener(unohelper.Base, XAdjustmentListener):
+        """Scrollbar thumb drag — Calc controller mouse handlers never see this."""
+
+        def __init__(self, panel):
+            self.panel = panel
+
+        def adjustmentValueChanged(self, event):
+            self.panel._on_view_input("scroll")
 
         def disposing(self, event):
             pass
@@ -1213,6 +1929,7 @@ def _init_runtime():
     g["_SelectionListener"] = _SelectionListener
     g["_ModifyListener"] = _ModifyListener
     g["_ViewScrollHandler"] = _ViewScrollHandler
+    g["_AdjustListener"] = _AdjustListener
     g["FormulaPanelController"] = FormulaPanelController
     g["_CalcFrameListener"] = _CalcFrameListener
     g["_DocumentEventListener"] = _DocumentEventListener
@@ -1241,15 +1958,6 @@ _document_listeners = {}
 _frames_with_listener = set()
 
 _FRAME_ACTION_NAMES = None  # set in _init_runtime()
-
-def _panel_skip_offscreen():
-    """Debug: LIKESHEETS_PANEL_ALWAYS=1 skips off-screen check (still requires edit mode)."""
-    return os.environ.get("LIKESHEETS_PANEL_ALWAYS", "").strip().lower() in (
-        "1", "true", "yes")
-
-
-def _panel_always_visible():
-    return _panel_skip_offscreen()
 
 
 def _parse_job_environment(args):
@@ -1360,7 +2068,7 @@ def _cell_in_visible_range(controller, addr):
 def _cell_display_text(cell):
     formula = cell.getFormula()
     if formula:
-        return formula
+        return _normalize_formula_text(formula)
     return cell.getString()
 
 
