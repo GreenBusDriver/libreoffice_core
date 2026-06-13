@@ -1,0 +1,12 @@
+{
+  "name": "insert_enter_command",
+  "steps": [
+    {"set_cell": {"col": 0, "row": 0, "text": ""}},
+    {"select": {"col": 0, "row": 0}},
+    {"key": "i"},
+    {"wait_ms": 300},
+    {"assert_mode": "insert"},
+    {"key": "Escape"},
+    {"assert_mode": "command"}
+  ]
+}

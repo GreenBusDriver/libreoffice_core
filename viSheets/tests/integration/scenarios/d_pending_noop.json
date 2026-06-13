@@ -1,0 +1,11 @@
+{
+  "name": "d_pending_noop",
+  "steps": [
+    {"set_cell": {"col": 1, "row": 1, "text": "keep"}},
+    {"select": {"col": 1, "row": 1}},
+    {"key": "d"},
+    {"wait_ms": 300},
+    {"assert_mode": "command"},
+    {"assert_cell": {"col": 1, "row": 1, "text": "keep"}}
+  ]
+}

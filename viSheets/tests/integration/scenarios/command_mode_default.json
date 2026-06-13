@@ -1,0 +1,6 @@
+{
+  "name": "command_mode_default",
+  "steps": [
+    {"assert_mode": "command"}
+  ]
+}

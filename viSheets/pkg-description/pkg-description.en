@@ -1,0 +1,3 @@
+viSheets adds vi-style modal keybindings to LibreOffice Calc: Command, Insert, Visual, and CellCommand modes with hjkl navigation, yank/cut/paste, and row/column two-character commands.
+
+Remove the LikeSheets extension before installing viSheets — they are mutually exclusive.

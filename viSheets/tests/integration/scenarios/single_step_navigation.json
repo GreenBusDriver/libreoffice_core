@@ -1,0 +1,11 @@
+{
+  "name": "single_step_navigation",
+  "steps": [
+    {"set_cell": {"col": 0, "row": 0, "text": "anchor"}},
+    {"select": {"col": 0, "row": 0}},
+    {"gui_key": "j"},
+    {"assert_selection": {"col": 0, "row": 1}},
+    {"gui_key": "j"},
+    {"assert_selection": {"col": 0, "row": 2}}
+  ]
+}

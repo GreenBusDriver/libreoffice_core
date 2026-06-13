@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<oor:component-data xmlns:oor="http://openoffice.org/2001/registry"
+                    xmlns:xs="http://www.w3.org/2001/XMLSchema"
+                    oor:name="Jobs"
+                    oor:package="org.openoffice.Office">
+  <node oor:name="Jobs">
+    <node oor:name="ViSheetsStartup" oor:op="fuse">
+      <prop oor:name="Service" oor:type="xs:string">
+        <value>org.visheets.ViSheetsJob</value>
+      </prop>
+      <prop oor:name="Context" oor:type="xs:string">
+        <value>com.sun.star.sheet.SpreadsheetDocument</value>
+      </prop>
+    </node>
+  </node>
+  <node oor:name="Events">
+    <node oor:name="onDocumentOpened" oor:op="fuse">
+      <node oor:name="JobList">
+        <node oor:name="ViSheetsStartup" oor:op="replace"/>
+      </node>
+    </node>
+  </node>
+</oor:component-data>

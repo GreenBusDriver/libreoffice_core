@@ -1,0 +1,11 @@
+{
+  "name": "visual_enter_command",
+  "steps": [
+    {"select": {"col": 0, "row": 0}},
+    {"key": "v"},
+    {"assert_mode": "visual"},
+    {"key": "j"},
+    {"key": "Escape"},
+    {"assert_mode": "command"}
+  ]
+}
