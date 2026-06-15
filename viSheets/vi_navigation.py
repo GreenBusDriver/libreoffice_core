@@ -95,6 +95,18 @@ def go_bottom(ctx, controller):
     u.dispatch(ctx, controller, ".uno:GoDownToEndOfData")
 
 
+def go_a1(ctx, controller, document):
+    addr = u.cell_address(controller.getSelection())
+    if addr is None:
+        return False
+    target = u.copy_addr(addr)
+    target.Column = 0
+    target.Row = 0
+    u.select_cell(controller, document, target)
+    log.debug("nav", "jump A1 at sheet %d" % int(target.Sheet))
+    return True
+
+
 def tab_right(ctx, controller):
     u.dispatch(ctx, controller, ".uno:GoRight")
 

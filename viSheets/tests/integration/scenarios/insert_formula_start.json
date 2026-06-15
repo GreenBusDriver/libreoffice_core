@@ -1,0 +1,13 @@
+{
+  "name": "insert_formula_start",
+  "steps": [
+    {"select": {"col": 0, "row": 0}},
+    {"gui_key": "="},
+    {"assert_mode": "insert"},
+    {"assert_edit": {"text": "=", "cursor": 1}},
+    {"key": "Escape"},
+    {"assert_mode": "cell_command"},
+    {"key": "Escape"},
+    {"assert_mode": "command"}
+  ]
+}

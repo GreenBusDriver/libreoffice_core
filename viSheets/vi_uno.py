@@ -12,10 +12,46 @@ SHEET_CELL = "com.sun.star.table.Cell"
 
 KEY_RETURN = 1280
 KEY_ESCAPE = 1281
-KEY_F2 = 1282
+KEY_TAB = 1282
 KEY_BACKSPACE = 1283
-KEY_DELETE = 1284
-KEY_TAB = 1285
+KEY_SPACE = 1284
+KEY_INSERT = 1285
+KEY_DELETE = 1286
+KEY_ADD = 1287
+KEY_SUBTRACT = 1288
+KEY_MULTIPLY = 1289
+KEY_DIVIDE = 1290
+KEY_POINT = 1291
+KEY_COMMA = 1292
+KEY_LESS = 1293
+KEY_GREATER = 1294
+KEY_EQUAL = 1295
+KEY_SEMICOLON = 1317
+KEY_QUOTERIGHT = 1318
+KEY_BRACKETLEFT = 1315
+KEY_BRACKETRIGHT = 1316
+KEY_COLON = 1320
+KEY_NUMBERSIGN = 191
+
+# com.sun.star.awt.Key punctuation (Calc GUI KeyEvents often omit KeyChar)
+_AWT_CHAR_KEYS = {
+    KEY_SPACE: " ",
+    KEY_ADD: "+",
+    KEY_SUBTRACT: "-",
+    KEY_MULTIPLY: "*",
+    KEY_DIVIDE: "/",
+    KEY_POINT: ".",
+    KEY_COMMA: ",",
+    KEY_LESS: "<",
+    KEY_GREATER: ">",
+    KEY_EQUAL: "=",
+    KEY_SEMICOLON: ";",
+    KEY_QUOTERIGHT: "'",
+    KEY_BRACKETLEFT: "[",
+    KEY_BRACKETRIGHT: "]",
+    KEY_COLON: ":",
+    KEY_NUMBERSIGN: "#",
+}
 
 MOD_SHIFT = 1
 MOD_CTRL = 2
@@ -184,9 +220,7 @@ def select_row_range(controller, document, addr, row_count=1):
     try:
         sheet = document.Sheets.getByIndex(addr.Sheet)
         end_row = int(addr.Row) + int(row_count) - 1
-        last_col = sheet.getColumns().getCount() - 1
-        if last_col < 0:
-            last_col = 1023
+        last_col = sheet_used_end_col(sheet)
         rng = sheet.getCellRangeByPosition(
             0, addr.Row, last_col, end_row)
         controller.select(rng)
@@ -200,14 +234,174 @@ def select_col_range(controller, document, addr, col_count=1):
     try:
         sheet = document.Sheets.getByIndex(addr.Sheet)
         end_col = int(addr.Column) + int(col_count) - 1
-        last_row = sheet.getRows().getCount() - 1
-        if last_row < 0:
-            last_row = 1048575
+        last_row = sheet_used_end_row(sheet)
         rng = sheet.getCellRangeByPosition(
             int(addr.Column), 0, end_col, last_row)
         controller.select(rng)
     except Exception:
         log.exception("uno", "select_col_range failed")
+
+
+def sheet_used_bounds(sheet):
+    """Return (start_col, start_row, end_col, end_row) for sheet data."""
+    try:
+        from com.sun.star.sheet import XUsedAreaCursor
+        cursor = sheet.createCursor()
+        used = cursor.queryInterface(XUsedAreaCursor)
+        if used is None:
+            raise RuntimeError("no XUsedAreaCursor")
+        used.gotoStartOfUsedArea(False)
+        start = cursor.getRangeAddress()
+        used.gotoEndOfUsedArea(True)
+        end = cursor.getRangeAddress()
+        return (
+            int(start.StartColumn), int(start.StartRow),
+            int(end.EndColumn), int(end.EndRow),
+        )
+    except Exception:
+        log.exception("uno", "sheet_used_bounds failed")
+        return 0, 0, 1023, 1023
+
+
+def sheet_used_end_col(sheet):
+    return sheet_used_bounds(sheet)[2]
+
+
+def sheet_used_end_row(sheet):
+    return sheet_used_bounds(sheet)[3]
+
+
+def formula_edit_text(raw):
+    """Edit-buffer text for a formula cell (exactly one leading '=')."""
+    t = (raw or "").strip()
+    if not t:
+        return ""
+    while t.startswith("="):
+        t = t[1:]
+    return "=" + t
+
+
+def formula_expects_reference(text):
+    """True when the user is mid-formula and likely picking a cell (e.g. after '+')."""
+    if not text or not text.startswith("="):
+        return False
+    stripped = text.rstrip()
+    if not stripped:
+        return False
+    return stripped[-1] in "+-*/(,"
+
+
+def format_cell_ref(document, addr, edit_addr):
+    ref = "%s%d" % (col_to_a1(addr.Column), int(addr.Row) + 1)
+    if (
+        document is not None
+        and edit_addr is not None
+        and addr.Sheet != edit_addr.Sheet
+    ):
+        try:
+            name = document.Sheets.getByIndex(addr.Sheet).Name
+            if " " in name or "." in name:
+                ref = "'%s'.%s" % (name.replace("'", "''"), ref)
+            else:
+                ref = "%s.%s" % (name, ref)
+        except Exception:
+            pass
+    return ref
+
+
+def _extract_status_string(state):
+    if state is None:
+        return None
+    if isinstance(state, str):
+        return state
+    try:
+        if hasattr(state, "getString"):
+            text = state.getString()
+            if text:
+                return text
+    except Exception:
+        pass
+    try:
+        value = getattr(state, "Value", None)
+        if isinstance(value, str):
+            return value
+    except Exception:
+        pass
+    return None
+
+
+def query_formula_state(ctx, controller):
+    """Read the live formula input line via .uno:Formula GetState."""
+    if controller is None or ctx is None:
+        return None
+    try:
+        from com.sun.star.frame import XStatusListener
+    except Exception:
+        return None
+
+    import unohelper
+
+    class _OnceStatusListener(unohelper.Base, XStatusListener):
+        def __init__(self):
+            self.text = None
+
+        def statusChanged(self, event):
+            self.text = _extract_status_string(getattr(event, "State", None))
+
+        def disposing(self, event):
+            pass
+
+    url = parse_uno_url(ctx, ".uno:Formula")
+    try:
+        if not hasattr(controller, "queryDispatch"):
+            return None
+        dispatch_obj = controller.queryDispatch(url, "_self", 0)
+        if dispatch_obj is None:
+            return None
+        listener = _OnceStatusListener()
+        dispatch_obj.addStatusListener(listener, url)
+        dispatch_obj.removeStatusListener(listener, url)
+        text = listener.text
+        if text is None:
+            return None
+        return formula_edit_text(text)
+    except Exception:
+        log.debug("uno", "query_formula_state failed")
+        return None
+
+
+class undo_context(object):
+    """Batch UNO mutations into a single undo step on the document."""
+
+    def __init__(self, document, label="viSheets"):
+        self._document = document
+        self._label = label
+        self._undo = None
+
+    def __enter__(self):
+        doc = self._document
+        if doc is None:
+            return self
+        try:
+            from com.sun.star.document import XUndoManagerSupplier
+            supplier = doc.queryInterface(XUndoManagerSupplier)
+            if supplier is not None:
+                self._undo = supplier.getUndoManager()
+                if self._undo is not None:
+                    self._undo.enterUndoContext(self._label)
+        except Exception:
+            log.debug("uno", "enterUndoContext failed")
+            self._undo = None
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        if self._undo is None:
+            return False
+        try:
+            self._undo.leaveUndoContext()
+        except Exception:
+            log.debug("uno", "leaveUndoContext failed")
+        return False
 
 
 def cell_text(document, addr):
@@ -216,11 +410,10 @@ def cell_text(document, addr):
     try:
         sheet = document.Sheets.getByIndex(addr.Sheet)
         cell = sheet.getCellByPosition(addr.Column, addr.Row)
-        text = cell.getString() or ""
         formula = cell.getFormula() or ""
-        if formula and formula != text:
-            return "=" + formula
-        return text
+        if formula:
+            return formula_edit_text(formula)
+        return cell.getString() or ""
     except Exception:
         return ""
 
@@ -245,7 +438,7 @@ def key_code(event):
 def key_char(event):
     ch = event.KeyChar
     if isinstance(ch, str):
-        if len(ch) == 1:
+        if len(ch) == 1 and ch != "\0":
             return ch
         if not ch:
             return ""
@@ -266,11 +459,70 @@ def letter_from_key_code(code):
         code = int(code)
     except (TypeError, ValueError):
         return ""
+    if code == KEY_SPACE:
+        return " "
     if 512 <= code <= 537:
         return chr(ord("A") + (code - 512)).lower()
     if 32 <= code <= 126:
         return chr(code).lower()
     return ""
+
+
+def char_from_key_code(code):
+    """Map AWT key codes to a typed character (letters, digits, punctuation)."""
+    try:
+        code = int(code)
+    except (TypeError, ValueError):
+        return ""
+    mapped = _AWT_CHAR_KEYS.get(code)
+    if mapped is not None:
+        return mapped
+    ch = digit_from_key_code(code)
+    if ch:
+        return ch
+    if 512 <= code <= 537:
+        return chr(ord("A") + (code - 512)).lower()
+    if 32 <= code <= 126:
+        return chr(code)
+    return ""
+
+
+def typing_char(ch, code):
+    """Character for edit input: prefer KeyChar, else AWT/ASCII mapping."""
+    if ch and len(ch) == 1 and ch != "\0":
+        return ch
+    return char_from_key_code(code)
+
+
+def punct_key_code(ch):
+    """Map a single punctuation char to com.sun.star.awt.Key if known."""
+    if not ch or len(ch) != 1:
+        return 0
+    for code, mapped in _AWT_CHAR_KEYS.items():
+        if mapped == ch:
+            return code
+    o = ord(ch)
+    if 32 <= o <= 126:
+        return o
+    return 0
+
+
+def digit_from_key_code(code):
+    """Map com.sun.star.awt.Key NUM0..NUM9 (256..265) to '0'..'9'."""
+    try:
+        code = int(code)
+    except (TypeError, ValueError):
+        return ""
+    if 256 <= code <= 265:
+        return chr(ord("0") + (code - 256))
+    return ""
+
+
+def digit_key_code(ch):
+    """Map '0'..'9' to com.sun.star.awt.Key NUM0..NUM9 (256..265)."""
+    if not ch or len(ch) != 1 or not ch.isdigit():
+        return 0
+    return 256 + int(ch)
 
 
 def letter_key_code(ch):
@@ -289,7 +541,8 @@ def gui_key_event(ch="", code=0, mod=0):
         code = letter_key_code(ch)
     ev = uno.createUnoStruct("com.sun.star.awt.KeyEvent")
     ev.KeyCode = int(code)
-    ev.KeyChar = "" if ch is None else str(ch)
+    # Calc often leaves KeyChar empty; pyuno rejects "" — use NUL like an unset char.
+    ev.KeyChar = ch if ch else "\0"
     ev.Modifiers = int(mod)
     return ev
 
@@ -298,7 +551,7 @@ def event_key(event):
     code = key_code(event)
     ch = key_char(event)
     if not ch:
-        ch = letter_from_key_code(code)
+        ch = char_from_key_code(code)
     return ch, code, modifiers(event)
 
 

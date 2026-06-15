@@ -1,0 +1,14 @@
+{
+  "name": "ex_commands",
+  "steps": [
+    {"key": ":"},
+    {"assert_mode": "vim_command"},
+    {"assert_title_contains": "vi:EX"},
+    {"key": "w"},
+    {"key": "Return"},
+    {"assert_mode": "command"},
+    {"key": ":"},
+    {"key": "Escape"},
+    {"assert_mode": "command"}
+  ]
+}

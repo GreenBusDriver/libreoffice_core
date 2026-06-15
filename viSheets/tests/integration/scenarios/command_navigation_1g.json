@@ -1,0 +1,10 @@
+{
+  "name": "command_navigation_1g",
+  "steps": [
+    {"set_cell": {"col": 2, "row": 4, "text": "far"}},
+    {"select": {"col": 2, "row": 4}},
+    {"gui_key": "1"},
+    {"gui_key": "G"},
+    {"assert_selection": {"col": 0, "row": 0}}
+  ]
+}

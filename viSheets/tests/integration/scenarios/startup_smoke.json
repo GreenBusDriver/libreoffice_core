@@ -3,7 +3,7 @@
   "steps": [
     {"assert_single_panel": true},
     {"assert_mode": "command"},
-    {"assert_title_contains": "viSheets [COMMAND]"},
+    {"assert_title_contains": "vi:CMD"},
     {"assert_key_handlers": true},
     {"set_cell": {"col": 0, "row": 0, "text": "start"}},
     {"select": {"col": 0, "row": 0}},

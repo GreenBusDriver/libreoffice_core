@@ -1,0 +1,29 @@
+{
+  "name": "insert_space",
+  "steps": [
+    {"set_cell": {"col": 0, "row": 0, "text": ""}},
+    {"set_cell": {"col": 0, "row": 1, "text": ""}},
+    {"select": {"col": 0, "row": 0}},
+    {"gui_key": "i"},
+    {"wait_ms": 300},
+    {"gui_key": "a"},
+    {"gui_key": " "},
+    {"gui_key": "b"},
+    {"key": "Escape"},
+    {"assert_mode": "cell_command"},
+    {"assert_edit": {"text": "a b", "cursor": 3}},
+    {"key": "Escape"},
+    {"assert_mode": "command"},
+    {"assert_cell": {"col": 0, "row": 0, "text": "a b"}},
+    {"select": {"col": 0, "row": 1}},
+    {"gui_key": "i"},
+    {"wait_ms": 300},
+    {"gui_key": "x"},
+    {"gui_key": " "},
+    {"gui_key": "y"},
+    {"key": "Escape"},
+    {"assert_edit": {"text": "x y", "cursor": 3}},
+    {"key": "Escape"},
+    {"assert_cell": {"col": 0, "row": 1, "text": "x y"}}
+  ]
+}

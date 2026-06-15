@@ -1,0 +1,12 @@
+{
+  "name": "dr_delete_row",
+  "steps": [
+    {"set_cell": {"col": 0, "row": 10, "text": "keep"}},
+    {"set_cell": {"col": 0, "row": 11, "text": "gone"}},
+    {"select": {"col": 0, "row": 11}},
+    {"key": "d"},
+    {"key": "r"},
+    {"assert_cell": {"col": 0, "row": 10, "text": "keep"}},
+    {"assert_cell": {"col": 0, "row": 11, "text": ""}}
+  ]
+}

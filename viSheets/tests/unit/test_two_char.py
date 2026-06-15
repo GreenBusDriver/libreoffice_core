@@ -60,6 +60,28 @@ class TwoCharRoutingTests(unittest.TestCase):
                 commands.handle_two_char(ctx, controller, document, state, "y", 0))
         copy_cell.assert_called_once()
 
+    @mock.patch("vi_commands.copy_rows")
+    def test_yr_yanks_row(self, copy_rows):
+        state = modes.ModeState()
+        state.pending_command = "y"
+        ctx = controller = document = mock.Mock()
+        with mock.patch("vi_commands.u.cell_address") as ca:
+            ca.return_value = mock.Mock(Sheet=0, Column=0, Row=2)
+            self.assertTrue(
+                commands.handle_two_char(ctx, controller, document, state, "r", 0))
+        copy_rows.assert_called_once()
+
+    @mock.patch("vi_commands.copy_cols")
+    def test_yc_yanks_col(self, copy_cols):
+        state = modes.ModeState()
+        state.pending_command = "y"
+        ctx = controller = document = mock.Mock()
+        with mock.patch("vi_commands.u.cell_address") as ca:
+            ca.return_value = mock.Mock(Sheet=0, Column=1, Row=2)
+            self.assertTrue(
+                commands.handle_two_char(ctx, controller, document, state, "c", 0))
+        copy_cols.assert_called_once()
+
     def test_d_other_noop(self):
         state = self._state()
         ctx = controller = document = mock.Mock()

@@ -12,6 +12,7 @@ import vi_uno as u
 import vi_visual as visual
 import vi_ex as ex
 import vi_cell_edit as cell_edit
+import vi_yank as yank
 
 
 def _arm_pending(controller, state, pending_char, on_timeout):
@@ -60,32 +61,52 @@ def delete_cols(document, addr, count):
     sheet.Columns.removeByIndex(int(addr.Column), int(count))
 
 
-def cut_cell(ctx, controller, document, addr):
+def cut_cell(ctx, controller, document, state, addr):
+    state.yank = yank.capture_cell(document, addr)
     u.select_cell(controller, document, addr)
     u.dispatch(ctx, controller, ".uno:Cut")
 
 
-def copy_cell(ctx, controller, document, addr):
+def copy_cell(ctx, controller, document, state, addr):
+    state.yank = yank.capture_cell(document, addr)
     u.select_cell(controller, document, addr)
     u.dispatch(ctx, controller, ".uno:Copy")
 
 
-def cut_rows(ctx, controller, document, addr, count):
+def cut_rows(ctx, controller, document, state, addr, count):
+    state.yank = yank.capture_row(document, addr, count)
+    delete_rows(document, addr, count)
+    log.info("cmd", "cut row x%d at %s (removed)" % (count, u.format_addr(addr)))
+
+
+def cut_cols(ctx, controller, document, state, addr, count):
+    state.yank = yank.capture_col(document, addr, count)
+    delete_cols(document, addr, count)
+    log.info("cmd", "cut col x%d at %s (removed)" % (count, u.format_addr(addr)))
+
+
+def copy_rows(ctx, controller, document, state, addr, count):
+    state.yank = yank.capture_row(document, addr, count)
     u.select_row_range(controller, document, addr, count)
-    u.dispatch(ctx, controller, ".uno:Cut")
-    u.select_cell(controller, document, addr)
+    u.dispatch(ctx, controller, ".uno:Copy")
+    log.info("cmd", "yank row x%d at %s" % (count, u.format_addr(addr)))
 
 
-def cut_cols(ctx, controller, document, addr, count):
+def copy_cols(ctx, controller, document, state, addr, count):
+    state.yank = yank.capture_col(document, addr, count)
     u.select_col_range(controller, document, addr, count)
-    u.dispatch(ctx, controller, ".uno:Cut")
-    u.select_cell(controller, document, addr)
-
-
-def copy_rows(ctx, controller, document, addr, count):
-    u.select_row_range(controller, document, addr, count)
     u.dispatch(ctx, controller, ".uno:Copy")
-    u.select_cell(controller, document, addr)
+    log.info("cmd", "yank col x%d at %s" % (count, u.format_addr(addr)))
+
+
+def paste_yank(ctx, controller, document, state):
+    addr = u.cell_address(controller.getSelection())
+    if addr is None:
+        return False
+    if state.yank is not None and yank.paste(document, addr, state.yank):
+        return True
+    log.debug("cmd", "paste fallback to LO clipboard at %s" % u.format_addr(addr))
+    return u.dispatch(ctx, controller, ".uno:Paste")
 
 
 def handle_two_char(ctx, controller, document, state, ch, code):
@@ -114,19 +135,27 @@ def handle_two_char(ctx, controller, document, state, ch, code):
         insert_cols(document, addr, False, n)
         return True
     if pair == ("d", "r"):
-        cut_rows(ctx, controller, document, addr, n)
+        cut_rows(ctx, controller, document, state, addr, n)
         state.mode = modes.MODE_COMMAND
         return True
     if pair == ("d", "c"):
-        cut_cols(ctx, controller, document, addr, n)
+        cut_cols(ctx, controller, document, state, addr, n)
         state.mode = modes.MODE_COMMAND
         return True
     if pair == ("d", "d"):
-        cut_cell(ctx, controller, document, addr)
+        cut_cell(ctx, controller, document, state, addr)
         state.mode = modes.MODE_COMMAND
         return True
     if pair == ("y", "y"):
-        copy_cell(ctx, controller, document, addr)
+        copy_cell(ctx, controller, document, state, addr)
+        state.mode = modes.MODE_COMMAND
+        return True
+    if pair == ("y", "r"):
+        copy_rows(ctx, controller, document, state, addr, n)
+        state.mode = modes.MODE_COMMAND
+        return True
+    if pair == ("y", "c"):
+        copy_cols(ctx, controller, document, state, addr, n)
         state.mode = modes.MODE_COMMAND
         return True
     # d+other, y+other, i/a+unknown: no-op per spec
@@ -168,12 +197,15 @@ def handle_command(ctx, controller, document, desktop, state, ch, code, mod):
         return True
 
     if ch == "g":
+        count = state.repeat_count
         state.clear_repeat()
-        nav.go_top(ctx, controller)
-        return True
-    if ch == "G":
-        state.clear_repeat()
-        nav.go_bottom(ctx, controller)
+        if u.is_shift(mod):
+            if count == 1:
+                nav.go_a1(ctx, controller, document)
+            else:
+                nav.go_bottom(ctx, controller)
+        else:
+            nav.go_top(ctx, controller)
         return True
 
     if code == u.KEY_TAB:
@@ -221,12 +253,14 @@ def handle_command(ctx, controller, document, desktop, state, ch, code, mod):
 
     if ch in ("p", "P"):
         state.clear_repeat()
-        u.dispatch(ctx, controller, ".uno:Paste")
+        paste_yank(ctx, controller, document, state)
         return True
 
     if ch == "x" and not u.is_ctrl(mod):
         state.clear_repeat()
-        u.dispatch(ctx, controller, ".uno:Cut")
+        addr = u.cell_address(controller.getSelection())
+        if addr is not None:
+            cut_cell(ctx, controller, document, state, addr)
         return True
 
     if ch == "d" and not u.is_ctrl(mod):
@@ -251,6 +285,9 @@ def handle_command(ctx, controller, document, desktop, state, ch, code, mod):
     if u.is_escape(code):
         state.clear_pending()
         state.clear_repeat()
+        return True
+
+    if cell_edit.start_typing(ctx, controller, document, state, ch, code, mod):
         return True
 
     # Swallow unhandled keys so Calc does not also act on them (double nav, stray edit).

@@ -1,0 +1,15 @@
+{
+  "name": "insert_backspace",
+  "steps": [
+    {"select": {"col": 0, "row": 0}},
+    {"key": "i"},
+    {"wait_ms": 300},
+    {"key": "a"},
+    {"key": "b"},
+    {"key": "c"},
+    {"key": "Backspace"},
+    {"assert_edit": {"text": "ab", "cursor": 2, "mode": "insert"}},
+    {"key": "Return"},
+    {"assert_cell": {"col": 0, "row": 0, "text": "ab"}}
+  ]
+}

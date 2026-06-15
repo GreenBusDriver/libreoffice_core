@@ -1,0 +1,29 @@
+{
+  "name": "cell_cmd_motions",
+  "steps": [
+    {"set_cell": {"col": 0, "row": 0, "text": "hello world"}},
+    {"select": {"col": 0, "row": 0}},
+    {"gui_key": "a"},
+    {"wait_ms": 300},
+    {"key": "Escape"},
+    {"assert_mode": "cell_command"},
+    {"assert_edit": {"text": "hello world", "cursor": 11}},
+    {"gui_key": "0"},
+    {"assert_edit": {"cursor": 0}},
+    {"assert_title_contains": "|hello world"},
+    {"gui_key": "w"},
+    {"assert_edit": {"cursor": 6}},
+    {"gui_key": "b"},
+    {"assert_edit": {"cursor": 0}},
+    {"gui_key": "$"},
+    {"assert_edit": {"cursor": 11}},
+    {"gui_key": "h"},
+    {"gui_key": "h"},
+    {"assert_edit": {"cursor": 9, "text": "hello world"}},
+    {"gui_key": "l"},
+    {"assert_edit": {"cursor": 10}},
+    {"key": "Escape"},
+    {"assert_mode": "command"},
+    {"assert_cell": {"col": 0, "row": 0, "text": "hello world"}}
+  ]
+}

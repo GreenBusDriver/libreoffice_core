@@ -1,0 +1,21 @@
+{
+  "name": "insert_esc_cell_command",
+  "steps": [
+    {"set_cell": {"col": 0, "row": 0, "text": ""}},
+    {"select": {"col": 0, "row": 0}},
+    {"gui_key": "i"},
+    {"wait_ms": 300},
+    {"key": "x"},
+    {"assert_mode": "insert"},
+    {"assert_title_contains": "vi:INS"},
+    {"gui_key": "Escape"},
+    {"assert_mode": "cell_command"},
+    {"assert_title_contains": "vi:CELL"},
+    {"assert_title_contains": "|"},
+    {"assert_title_contains": "cur 1/1"},
+    {"assert_edit": {"text": "x", "cursor": 1, "addr": {"col": 0, "row": 0}}},
+    {"gui_key": "Escape"},
+    {"assert_mode": "command"},
+    {"assert_cell": {"col": 0, "row": 0, "text": "x"}}
+  ]
+}

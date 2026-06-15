@@ -1,0 +1,11 @@
+{
+  "name": "undo_cut_cell",
+  "steps": [
+    {"set_cell": {"col": 0, "row": 0, "text": "undo_me"}},
+    {"select": {"col": 0, "row": 0}},
+    {"key": "x"},
+    {"assert_cell": {"col": 0, "row": 0, "text": ""}},
+    {"key": "u"},
+    {"assert_cell": {"col": 0, "row": 0, "text": "undo_me"}}
+  ]
+}

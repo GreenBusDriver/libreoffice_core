@@ -30,6 +30,16 @@ def mode_label(mode):
     }.get(mode, mode.upper())
 
 
+def mode_label_short(mode):
+    return {
+        MODE_COMMAND: "CMD",
+        MODE_INSERT: "INS",
+        MODE_CELL_COMMAND: "CELL",
+        MODE_VISUAL: "VIS",
+        MODE_VIM_COMMAND: "EX",
+    }.get(mode, mode.upper())
+
+
 class ModeState(object):
     """Per-view modal input state."""
 
@@ -45,6 +55,9 @@ class ModeState(object):
         self.edit_addr = None
         self.command_buffer = ""
         self.append_mode = False  # 'a' insert at end vs 'i' at start
+        self.yank = None
+        self.formula_ui_active = False  # InputLineVisible is a toggle — call once per session
+        self.last_ref_pick_addr = None
 
     def clear_pending(self):
         self.pending_command = None
@@ -67,3 +80,5 @@ class ModeState(object):
         self.edit_cursor = 0
         self.edit_addr = None
         self.append_mode = False
+        self.formula_ui_active = False
+        self.last_ref_pick_addr = None

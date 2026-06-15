@@ -1,0 +1,16 @@
+{
+  "name": "cell_cmd_replace",
+  "steps": [
+    {"set_cell": {"col": 0, "row": 0, "text": "cat"}},
+    {"select": {"col": 0, "row": 0}},
+    {"gui_key": "a"},
+    {"wait_ms": 300},
+    {"key": "Escape"},
+    {"gui_key": "0"},
+    {"gui_key": "r"},
+    {"gui_key": "C"},
+    {"assert_edit": {"text": "Cat", "cursor": 0}},
+    {"key": "Escape"},
+    {"assert_cell": {"col": 0, "row": 0, "text": "Cat"}}
+  ]
+}

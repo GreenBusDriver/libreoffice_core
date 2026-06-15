@@ -31,7 +31,11 @@ export PATH="$PROGRAM:${PATH:-}"
 
 echo "=== viSheets integration tests ==="
 
-"$SCRIPT_DIR/dev-install.sh"
+if [[ "${VISHEETS_SKIP_INSTALL:-}" != "1" ]]; then
+  "$SCRIPT_DIR/dev-install.sh"
+else
+  echo "Skipping install (VISHEETS_SKIP_INSTALL=1)"
+fi
 
 pkill -f "$PROGRAM/soffice" 2>/dev/null || true
 sleep 1

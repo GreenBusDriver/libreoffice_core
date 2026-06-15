@@ -1,0 +1,23 @@
+{
+  "name": "cell_cmd_type_after_nav",
+  "steps": [
+    {"set_cell": {"col": 0, "row": 0, "text": "hello"}},
+    {"select": {"col": 0, "row": 0}},
+    {"gui_key": "i"},
+    {"wait_ms": 300},
+    {"key": "Escape"},
+    {"assert_mode": "cell_command"},
+    {"gui_key": "0"},
+    {"gui_key": "l"},
+    {"gui_key": "l"},
+    {"assert_edit": {"cursor": 2, "text": "hello"}},
+    {"gui_key": "z"},
+    {"assert_mode": "insert"},
+    {"assert_edit": {"text": "hezllo", "cursor": 3}},
+    {"key": "Escape"},
+    {"assert_mode": "cell_command"},
+    {"key": "Escape"},
+    {"assert_mode": "command"},
+    {"assert_cell": {"col": 0, "row": 0, "text": "hezllo"}}
+  ]
+}

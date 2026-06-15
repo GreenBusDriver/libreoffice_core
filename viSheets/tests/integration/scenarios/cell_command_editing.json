@@ -1,0 +1,21 @@
+{
+  "name": "cell_command_editing",
+  "steps": [
+    {"set_cell": {"col": 0, "row": 0, "text": ""}},
+    {"select": {"col": 0, "row": 0}},
+    {"gui_key": "i"},
+    {"wait_ms": 300},
+    {"key": "h"},
+    {"key": "e"},
+    {"key": "l"},
+    {"key": "l"},
+    {"key": "o"},
+    {"key": "Escape"},
+    {"assert_mode": "cell_command"},
+    {"gui_key": "d"},
+    {"gui_key": "d"},
+    {"key": "Escape"},
+    {"assert_mode": "command"},
+    {"assert_cell": {"col": 0, "row": 0, "text": ""}}
+  ]
+}

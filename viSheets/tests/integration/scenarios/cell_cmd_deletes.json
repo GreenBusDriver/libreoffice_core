@@ -1,0 +1,26 @@
+{
+  "name": "cell_cmd_deletes",
+  "steps": [
+    {"set_cell": {"col": 0, "row": 0, "text": "hello world"}},
+    {"select": {"col": 0, "row": 0}},
+    {"gui_key": "a"},
+    {"wait_ms": 300},
+    {"key": "Escape"},
+    {"gui_key": "0"},
+    {"gui_key": "x"},
+    {"assert_edit": {"text": "ello world", "cursor": 0}},
+    {"gui_key": "$"},
+    {"gui_key": "X"},
+    {"assert_edit": {"text": "ello worl", "cursor": 9}},
+    {"gui_key": "0"},
+    {"gui_key": "d"},
+    {"gui_key": "w"},
+    {"assert_edit": {"text": "worl", "cursor": 0}},
+    {"gui_key": "d"},
+    {"gui_key": "d"},
+    {"assert_edit": {"text": "", "cursor": 0}},
+    {"key": "Escape"},
+    {"assert_mode": "command"},
+    {"assert_cell": {"col": 0, "row": 0, "text": ""}}
+  ]
+}

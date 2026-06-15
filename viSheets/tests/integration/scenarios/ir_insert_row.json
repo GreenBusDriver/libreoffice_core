@@ -1,0 +1,12 @@
+{
+  "name": "ir_insert_row",
+  "steps": [
+    {"set_cell": {"col": 0, "row": 0, "text": "R0"}},
+    {"set_cell": {"col": 0, "row": 1, "text": "R1"}},
+    {"select": {"col": 0, "row": 1}},
+    {"key": "i"},
+    {"key": "r"},
+    {"assert_cell": {"col": 0, "row": 1, "text": ""}},
+    {"assert_cell": {"col": 0, "row": 2, "text": "R1"}}
+  ]
+}

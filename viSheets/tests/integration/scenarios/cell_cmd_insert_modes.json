@@ -1,0 +1,31 @@
+{
+  "name": "cell_cmd_insert_modes",
+  "steps": [
+    {"set_cell": {"col": 0, "row": 0, "text": "bc"}},
+    {"select": {"col": 0, "row": 0}},
+    {"gui_key": "i"},
+    {"wait_ms": 300},
+    {"key": "Escape"},
+    {"gui_key": "I"},
+    {"assert_mode": "insert"},
+    {"assert_edit": {"cursor": 0}},
+    {"key": "a"},
+    {"key": "Escape"},
+    {"assert_edit": {"text": "abc", "cursor": 1}},
+    {"gui_key": "A"},
+    {"assert_mode": "insert"},
+    {"assert_edit": {"cursor": 3}},
+    {"key": "d"},
+    {"key": "Escape"},
+    {"assert_edit": {"text": "abcd", "cursor": 4}},
+    {"gui_key": "0"},
+    {"gui_key": "a"},
+    {"assert_mode": "insert"},
+    {"assert_edit": {"cursor": 1}},
+    {"key": "X"},
+    {"key": "Escape"},
+    {"assert_edit": {"text": "aXbcd", "cursor": 2}},
+    {"key": "Escape"},
+    {"assert_cell": {"col": 0, "row": 0, "text": "aXbcd"}}
+  ]
+}

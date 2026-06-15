@@ -1,0 +1,15 @@
+{
+  "name": "multi_window_lifecycle",
+  "steps": [
+    {"assert_single_panel": true},
+    {"assert_key_handlers": true},
+    {"open_calc_document": {}},
+    {"wait_ms": 500},
+    {"assert_panel_count": 2},
+    {"assert_key_handlers": true},
+    {"close_calc_document": {"index": 1}},
+    {"wait_ms": 300},
+    {"assert_single_panel": true},
+    {"assert_key_handlers": true}
+  ]
+}

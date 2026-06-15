@@ -43,6 +43,8 @@ build_oxt
 
 export PATH="$INSTDIR/program:${PATH:-}"
 
+rm -f "$INSTDIR/.lock"
+
 echo "Removing old viSheets extension (if any)..."
 "$UNOPKG" remove -f "$ID" 2>/dev/null || true
 

@@ -78,6 +78,7 @@ class ViSheetsController(object):
         self.document = controller.getModel()
         self.state = modes.ModeState()
         self._handler_map = {}
+        self._selection_map = {}
         self._retired = False
         self.ensure_view_handlers()
 
@@ -95,6 +96,38 @@ class ViSheetsController(object):
             return ctrl
         return None
 
+    def _detach_selection_from(self, ctrl):
+        if ctrl is None:
+            return
+        stale = []
+        for key, (c, listener) in list(self._selection_map.items()):
+            try:
+                same = c == ctrl
+            except Exception:
+                same = key == id(ctrl)
+            if not same:
+                continue
+            try:
+                if hasattr(c, "removeSelectionChangeListener"):
+                    c.removeSelectionChangeListener(listener)
+            except Exception:
+                log.exception("ctrl", "removeSelectionChangeListener failed")
+            stale.append(key)
+        for key in stale:
+            self._selection_map.pop(key, None)
+
+    def on_selection_changed(self):
+        if self._retired:
+            return
+        ctrl = self._effective_controller()
+        if ctrl is None:
+            return
+        try:
+            cell_edit.on_selection_changed(
+                self.ctx, ctrl, self.document, self.state)
+        except Exception:
+            log.exception("ctrl", "on_selection_changed failed")
+
     def ensure_view_handlers(self):
         """Attach key handlers to every Calc view controller for this document."""
         if self._retired:
@@ -108,10 +141,14 @@ class ViSheetsController(object):
             if any(c == ctrl for c, _ in self._handler_map.values()):
                 continue
             self._detach_handler_from(ctrl)
+            self._detach_selection_from(ctrl)
             handler = create_key_handler(self)
             try:
                 ctrl.addKeyHandler(handler)
                 self._handler_map[id(ctrl)] = (ctrl, handler)
+                sel_listener = create_selection_listener(self)
+                ctrl.addSelectionChangeListener(sel_listener)
+                self._selection_map[id(ctrl)] = (ctrl, sel_listener)
                 log.info("ctrl", "key handler attached")
                 new_attach = True
             except Exception:
@@ -157,6 +194,13 @@ class ViSheetsController(object):
             except Exception:
                 log.exception("ctrl", "removeKeyHandler failed")
         self._handler_map.clear()
+        for key, (ctrl, listener) in list(self._selection_map.items()):
+            try:
+                if hasattr(ctrl, "removeSelectionChangeListener"):
+                    ctrl.removeSelectionChangeListener(listener)
+            except Exception:
+                log.exception("ctrl", "removeSelectionChangeListener failed")
+        self._selection_map.clear()
 
     def simulate_key(self, ch, code=0, mod=0):
         class E(object):
@@ -215,9 +259,17 @@ def _dispatch_key(panel, event):
     ch, code, mod = u.event_key(event)
     state = panel.state
     mode = state.mode
+    prev_mode = mode
     ch_lower = u.latin_lower(ch) if ch else ch
 
-    log.debug("key", "mode=%s code=%s ch=%r mod=%d" % (mode, code, ch, mod))
+    is_esc = u.is_escape(code)
+    if is_esc or mode in (modes.MODE_INSERT, modes.MODE_CELL_COMMAND):
+        log.info(
+            "key",
+            "mode=%s code=%s ch=%r mod=%d%s"
+            % (mode, code, ch, mod, " ESC" if is_esc else ""))
+    else:
+        log.debug("key", "mode=%s code=%s ch=%r mod=%d" % (mode, code, ch, mod))
 
     ctx = panel.ctx
     controller = panel._effective_controller()
@@ -245,41 +297,50 @@ def _dispatch_key(panel, event):
     elif mode == modes.MODE_INSERT:
         handled = cell_edit.handle_insert(
             ctx, controller, document, state, ch, code, mod)
+        if not handled and state.mode == modes.MODE_COMMAND:
+            log.info("key", "redispatch after stale insert edit")
+            handled = commands.handle_command(
+                ctx, controller, document, desktop, state, key, code, mod)
     elif mode == modes.MODE_CELL_COMMAND:
         handled = cell_edit.handle_cell_command(
-            ctx, controller, document, state, key, code, mod)
+            ctx, controller, document, state, ch, code, mod)
+        if not handled and state.mode == modes.MODE_COMMAND:
+            log.info("key", "redispatch after stale cell_command edit")
+            handled = commands.handle_command(
+                ctx, controller, document, desktop, state, key, code, mod)
     elif mode == modes.MODE_VISUAL:
         handled = visual.handle_key(ctx, controller, state, key, code, mod)
     elif mode == modes.MODE_VIM_COMMAND:
         handled = ex.handle_key(
             ctx, controller, document, desktop, state, ch, code, mod)
 
-    if handled:
+    if handled or prev_mode != state.mode:
+        if handled and (prev_mode != state.mode or is_esc):
+            log.info(
+                "key",
+                "transition: %s -> %s handled=%s esc=%s"
+                % (prev_mode, state.mode, handled, is_esc))
+        elif prev_mode != state.mode:
+            log.info(
+                "key",
+                "transition: %s -> %s handled=%s (stale edit cleared)"
+                % (prev_mode, state.mode, handled))
         _update_status(panel)
+    elif is_esc:
+        log.warn(
+            "key",
+            "Esc not handled in mode=%s (Calc may also react)" % prev_mode)
     return handled
 
 
 def refresh_status(panel):
-    _update_status(panel)
+    import vi_status
+    vi_status.update(panel)
 
 
 def _update_status(panel):
-    try:
-        controller = panel._effective_controller()
-        if controller is None:
-            return
-        frame = controller.getFrame()
-        if frame is None:
-            return
-        state = panel.state
-        label = modes.mode_label(state.mode)
-        pending = state.pending_command or ""
-        title = "viSheets [%s]" % label
-        if pending:
-            title += " %s_" % pending
-        frame.setTitle(title)
-    except Exception:
-        pass
+    import vi_status
+    vi_status.update(panel)
 
 
 def create_key_handler(panel):
@@ -317,7 +378,53 @@ def create_key_handler(panel):
     return ViKeyHandler(panel)
 
 
+def create_selection_listener(panel):
+    import unohelper
+    from com.sun.star.view import XSelectionChangeListener
+
+    class ViSelectionListener(unohelper.Base, XSelectionChangeListener):
+        def __init__(self, p):
+            self.panel = p
+
+        def changed(self, event):
+            try:
+                self.panel.on_selection_changed()
+            except Exception:
+                log.exception("ctrl", "selection changed failed")
+
+        def disposing(self, event):
+            pass
+
+    return ViSelectionListener(panel)
+
+
 _controllers = {}
+
+
+def _doc_identity(model):
+    if model is None:
+        return None
+    try:
+        loc = model.getLocation()
+        if loc:
+            return loc
+    except Exception:
+        pass
+    return id(model)
+
+
+def _same_document(a, b):
+    if a is None or b is None:
+        return False
+    try:
+        if a == b:
+            return True
+    except Exception:
+        pass
+    try:
+        return _doc_identity(a) == _doc_identity(b)
+    except Exception:
+        return False
 
 
 def _find_panel_for_model(model):
@@ -331,7 +438,7 @@ def _find_panel_for_model(model):
         if panel._retired:
             continue
         try:
-            if panel.document == model:
+            if _same_document(panel.document, model):
                 old_key = None
                 for k, p in list(_controllers.items()):
                     if p is panel:
@@ -355,7 +462,7 @@ def unique_panels():
             continue
         for existing in unique:
             try:
-                if existing.document == panel.document:
+                if _same_document(existing.document, panel.document):
                     break
             except Exception:
                 pass
@@ -375,6 +482,22 @@ def controller_for(ctx, controller, reason=""):
         return None
     panel = _find_panel_for_model(model)
     if panel is None or panel._retired:
+        unique = unique_panels()
+        if len(unique) == 1:
+            try:
+                smgr = ctx.ServiceManager
+                desktop = smgr.createInstanceWithContext(
+                    "com.sun.star.frame.Desktop", ctx)
+                if int(desktop.getComponents().getCount()) == 1:
+                    panel = unique[0]
+                    panel.document = model
+                    panel.controller = controller
+                    panel.ensure_view_handlers()
+                    _controllers[id(model)] = panel
+                    log.info("ctrl", "reuse panel (%s)" % reason)
+                    return panel
+            except Exception:
+                pass
         panel = ViSheetsController(ctx, controller)
         _controllers[id(model)] = panel
         log.info("ctrl", "new controller (%s)" % reason)

@@ -27,36 +27,64 @@ class ViSheetsTestDriver(unohelper.Base):
             return False
         ch = ""
         code = 0
+        mod = int(modifiers)
         if len(key) == 1:
-            code = u.letter_key_code(key)
+            if key.isdigit():
+                code = u.digit_key_code(key)
+            elif key.isalpha():
+                if key.isupper():
+                    mod |= u.MOD_SHIFT
+                code = u.letter_key_code(key.lower())
+            else:
+                code = u.punct_key_code(key)
+                if not code:
+                    ch = key
         elif key in ("Return", "Enter"):
             code = u.KEY_RETURN
         elif key == "Escape":
             code = u.KEY_ESCAPE
         elif key == "Tab":
             code = u.KEY_TAB
+        elif key == "Backspace":
+            code = u.KEY_BACKSPACE
+        elif key == "Delete":
+            code = u.KEY_DELETE
         else:
             ch = key
-        return panel.simulate_key(ch, code, int(modifiers))
+        return panel.simulate_key(ch, code, mod)
 
     def simulateGuiKey(self, key, modifiers=0):
         """Press a key through XKeyHandler.keyPressed (Calc GUI path)."""
         panel = self._panel()
         if panel is None:
             return False
-        code = 0
-        ch = ""
         if len(key) == 1:
-            ch = key
-        elif key in ("Return", "Enter"):
+            mod = int(modifiers)
+            if key.isdigit():
+                return panel.press_gui_key(
+                    ch="", code=u.digit_key_code(key), mod=mod)
+            if key.isalpha():
+                if key.isupper():
+                    mod |= u.MOD_SHIFT
+                return panel.press_gui_key(
+                    ch="", code=u.letter_key_code(key.lower()), mod=mod)
+            code = u.punct_key_code(key)
+            if code:
+                return panel.press_gui_key(ch="", code=code, mod=mod)
+            return False
+        if key in ("Return", "Enter"):
             code = u.KEY_RETURN
         elif key == "Escape":
             code = u.KEY_ESCAPE
         elif key == "Tab":
             code = u.KEY_TAB
+        elif key == "Backspace":
+            code = u.KEY_BACKSPACE
+        elif key == "Delete":
+            code = u.KEY_DELETE
         else:
             return False
-        return panel.press_gui_key(ch=ch, code=code, mod=int(modifiers))
+        return panel.press_gui_key(ch="", code=code, mod=int(modifiers))
 
     def getMode(self):
         panel = self._panel()
@@ -94,6 +122,10 @@ class ViSheetsTestDriver(unohelper.Base):
         return bool(panel._handler_map)
 
     def panelCount(self):
+        panel = self._panel()
+        if panel is not None:
+            import vi_integration
+            vi_integration._sync_controller_registry(panel.ctx, panel.document)
         return len(ctrl.unique_panels())
 
     def getCellString(self, column, row, sheet=0):
@@ -110,6 +142,26 @@ class ViSheetsTestDriver(unohelper.Base):
         except Exception:
             log.exception("test", "getCellString failed")
             return ""
+
+    def getEditState(self):
+        panel = self._panel()
+        if panel is None:
+            return None
+        state = panel.state
+        addr = state.edit_addr
+        sel = None
+        if addr is not None:
+            sel = {
+                "sheet": int(addr.Sheet),
+                "column": int(addr.Column),
+                "row": int(addr.Row),
+            }
+        return {
+            "mode": state.mode,
+            "text": state.edit_text,
+            "cursor": int(state.edit_cursor),
+            "addr": sel,
+        }
 
     def waitMs(self, ms):
         import time

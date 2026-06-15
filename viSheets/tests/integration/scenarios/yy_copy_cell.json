@@ -1,0 +1,13 @@
+{
+  "name": "yy_copy_cell",
+  "steps": [
+    {"set_cell": {"col": 0, "row": 0, "text": "src"}},
+    {"select": {"col": 0, "row": 0}},
+    {"key": "y"},
+    {"key": "y"},
+    {"assert_cell": {"col": 0, "row": 0, "text": "src"}},
+    {"select": {"col": 1, "row": 0}},
+    {"key": "p"},
+    {"assert_cell": {"col": 1, "row": 0, "text": "src"}}
+  ]
+}
